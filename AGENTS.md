@@ -492,9 +492,17 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   The revision returns the complete eight-section report, adds no new material,
   is told to hit a 4,300-word budget under the 4,500 hard cap (a fix that adds
   words must cut at least as many), never lengthens the draft, and places
-  `REVIEW_RESPONSE` only after Section 8. The parser removes the response block
-  wherever it appears and keeps report text on both sides, so a block placed
-  early cannot drop later sections. A complete revision that still exceeds the
+  `REVIEW_RESPONSE` only after Section 8. It fixes rather than annotates: an
+  unfixable figure is deleted with every conclusion that depends on it and the
+  deletion is logged in the response's `audit_notes`; a `model_rerun_required`
+  flag (the deleted figure was the sole support for the rating or fair value)
+  publishes the review as `UNRESOLVED`, never `REVISED`. The report prose is
+  investor-facing: no reviewer/process vocabulary, and every caveat either
+  changes a decision or is deleted, while the required disclosures (fiscal-label
+  convention, named share basis, missing inputs, segment limitation) stay.
+  The parser removes the response block wherever it appears and keeps report
+  text on both sides, so a block placed early cannot drop later sections. A
+  complete revision that still exceeds the
   cap is trimmed section by section: the first pass keeps tables, calculations
   and `SEGMENT_EVIDENCE`; a second pass may shorten table rows only in sections
   without calculations (the forecast/bridge and cash-flow tables are never cut).

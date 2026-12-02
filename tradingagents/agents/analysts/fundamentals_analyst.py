@@ -2072,9 +2072,21 @@ def create_fundamentals_analyst(llm, tools=None, review_llm=None):
                                 problems = []
                     if clean and not problems:
                         report = clean
+                        # A revision that deleted its support and asked for a
+                        # rebuilt model is published, but never as "REVISED":
+                        # the reader is told the review is unresolved.
+                        rerun = fundamentals_review.requires_model_rerun(
+                            review_response
+                        )
+                        if rerun:
+                            logger.warning(
+                                "Fundamentals revision deleted a figure that "
+                                "needs a rebuilt model; review is UNRESOLVED."
+                            )
                         review_status = (
                             "UNRESOLVED"
-                            if fundamentals_review.rejects_blocking(
+                            if rerun
+                            or fundamentals_review.rejects_blocking(
                                 review_response, findings
                             )
                             else "REVISED"

@@ -154,6 +154,39 @@ def test_a_review_with_findings_leads_to_one_revision(monkeypatch, tmp_path):
     assert result["messages"][0].content == REVISED.rstrip()
 
 
+def test_a_revision_that_needs_a_model_rerun_is_published_as_unresolved(monkeypatch, tmp_path):
+    node = _node(monkeypatch, tmp_path)
+
+    def fake_review(*args, **kwargs):
+        return (
+            "REVIEW_VERDICT: REVISE\n\n"
+            "| R1 | BLOCKING | ARITHMETIC | Valuation | EV uses an unavailable "
+            "input | model | Recompute |",
+            "TOOLS",
+        )
+
+    def fake_revision(*args, **kwargs):
+        return (
+            REVISED
+            + "\n\nREVIEW_RESPONSE:\n"
+            '{"responses": [{"id": "R1", "disposition": "ACCEPTED", '
+            '"reason": "deleted the EV row", "evidence": ["model"]}], '
+            '"audit_notes": ["EV row deleted: gross debt is not in the model"], '
+            '"model_rerun_required": true}',
+            "TOOLS",
+        )
+
+    monkeypatch.setattr(
+        fundamentals_review, "run_pre_read", lambda *a, **k: ("dossier", "TOOLS")
+    )
+    monkeypatch.setattr(fundamentals_review, "run_review", fake_review)
+    monkeypatch.setattr(fundamentals_review, "run_revision", fake_revision)
+
+    result = node(_state())
+
+    assert result["fundamentals_review_status"] == "UNRESOLVED"
+
+
 def test_a_clean_review_skips_the_revision_call(monkeypatch, tmp_path):
     node = _node(monkeypatch, tmp_path)
     calls = {"revision": 0}
@@ -846,6 +879,23 @@ def test_the_revision_prompt_states_a_budget_below_the_hard_cap():
     system = llm.messages[0].content
     assert f"{fundamentals_review.REVISION_WORD_BUDGET:,}" in system
     assert "never longer than the draft" in system
+    assert "Fix, don't annotate" in system
+    assert "audit_notes" in system
+    assert "model_rerun_required" in system
+    assert "not a product of" in system
+    assert "source class" in system
+
+
+def test_a_model_rerun_flag_is_read_from_the_response_block():
+    assert fundamentals_review.requires_model_rerun(
+        '{"responses": [], "model_rerun_required": true}'
+    )
+    assert not fundamentals_review.requires_model_rerun(
+        '{"responses": [], "model_rerun_required": false}'
+    )
+    assert fundamentals_review.requires_model_rerun(
+        '"model_rerun_required": true'
+    )
 
 
 def test_a_table_heavy_report_is_trimmed_in_a_section_without_calculations():

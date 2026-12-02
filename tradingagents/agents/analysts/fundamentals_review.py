@@ -21,7 +21,7 @@ from tradingagents.agents.context import fill_placeholders, get_language_instruc
 
 PRE_READ_PROMPT_VERSION = 1
 REVIEW_PROMPT_VERSION = 5
-REVISION_PROMPT_VERSION = 6
+REVISION_PROMPT_VERSION = 7
 
 REQUIRED_SECTIONS = (
     ("1", "Executive conclusion"),
@@ -220,6 +220,28 @@ Revision rules:
   merely because the reviewer asserts a different one.
 - If you reject or partially accept a finding, give the exact document, page or
   model field that supports your position.
+- Fix, don't annotate. For an accepted finding, change the number, sentence or
+  table and update every dependent figure. Never add report prose saying a
+  figure is wrong, unreconciled, "not a product of", or "not used" — that
+  belongs in the response block, not the report.
+- If a figure cannot be fixed (the model is locked, or the evidence is
+  missing), delete the figure and every sentence or conclusion that depends on
+  it, and record the deletion in `audit_notes`. Do not leave a caveat where the
+  figure was. State the missing input once in investor language ("not
+  disclosed") only where the section would otherwise read as complete.
+- The report is for an investor, not the reviewer. No process language in the
+  report: "agent", "model block", "vendor snapshot", "UNVERIFIED", "computed",
+  "residual plug", "source class", "blocking", "finding", or any comment about
+  the review or its method. Use the investor phrase instead ("company
+  guidance", "our forecast", "not disclosed"). Keep the required disclosures —
+  the fiscal-label convention, the named share basis, missing inputs and the
+  segment limitation — each in one plain sentence.
+- Source conflicts: use the higher-authority source and name it once (company
+  disclosure over broker estimate over our own forecast). State the competing
+  figure in one clause only when it changes the thesis or both sources have the
+  same authority; never choose silently between same-authority sources.
+- Each caveat must change a decision or be deleted; one sentence maximum.
+- A revision must not increase the word count.
 - Open only the documents a finding cites; call read_research_document with
   max_chars=6000 and read at most three documents.
 - Keep the eight-section report contract: Executive conclusion with the P/E and
@@ -241,16 +263,21 @@ Revision rules:
   Section 8 (Catalysts, risks), followed by the SEGMENT_EVIDENCE block if one is
   present.
 
-Only after the complete report, append:
+Only after the complete report, append one block (never inside the report):
 
 REVIEW_RESPONSE:
 {"responses": [
   {"id": "...", "disposition": "ACCEPTED|PARTIAL|REJECTED",
    "reason": "...", "evidence": ["..."]}
-]}
+ ],
+ "audit_notes": ["the figure deleted and why"],
+ "model_rerun_required": false}
 
-Never put REVIEW_RESPONSE before Section 8 or inside the report. Do not mention
-this response block in the report prose.
+`audit_notes` lists each figure you deleted because it could not be fixed. Set
+`model_rerun_required` to true only when a deleted figure is the sole support
+for the rating or the fair value; the runtime then records the review as
+unresolved rather than revised. Never put REVIEW_RESPONSE before Section 8 or
+inside the report, and do not mention this block in the report prose.
 """
 
 COMPLETION_TEMPLATE = r"""You are the Fundamentals Analyst who wrote the draft below.
@@ -727,6 +754,25 @@ def rejects_blocking(response: str, findings: str) -> bool:
         re.search(r'"disposition"\s*:\s*"REJECTED"', response or "", re.IGNORECASE)
         and re.search(r"\b(?:BLOCKING|BLOCKER)\b", findings or "", re.IGNORECASE)
     )
+
+
+def requires_model_rerun(response: str) -> bool:
+    """Whether the revision says a deleted figure needs a rebuilt model.
+
+    The flag travels inside ``REVIEW_RESPONSE``, which is stripped from the
+    report. A model can also print the flag without valid JSON, so a regex
+    fallback covers a truncated block; the status is then the same.
+    """
+    text = str(response or "").strip()
+    if not text:
+        return False
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return bool(
+            re.search(r'"model_rerun_required"\s*:\s*true', text, re.IGNORECASE)
+        )
+    return isinstance(data, dict) and data.get("model_rerun_required") is True
 
 
 def _word_count_basis(report: str) -> str:

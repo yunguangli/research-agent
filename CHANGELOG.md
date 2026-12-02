@@ -141,7 +141,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Fundamentals reviewer prompt v5 / revision prompt v6. The review checks units
+- Fundamentals reviewer prompt v5 / revision prompt v7. The review checks units
   and scale (e.g. 億円 vs bn), share-basis and debt-basis consistency across EPS,
   market cap, per-share value, EV and share count, the plausibility of the
   draft's own implied run-rates, the controlling valuation against its
@@ -151,7 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alongside the findings table. The revision is told to hit a 4,300-word budget
   under the 4,500 hard cap and never lengthen the draft; the cap fallback keeps
   the forecast/bridge and cash-flow tables whole and may shorten only
-  non-calculation table rows.
+  non-calculation table rows. It fixes rather than annotates: an unfixable
+  figure is deleted with the conclusions that depend on it and logged in the
+  response's `audit_notes`, and a `model_rerun_required` flag publishes the
+  review as `UNRESOLVED` instead of `REVISED`. Report prose is investor-facing
+  (no reviewer/process vocabulary); each caveat must change a decision or be
+  deleted, apart from the required disclosures (fiscal-label convention, named
+  share basis, missing inputs, segment limitation).
 
 ### Fixed
 
