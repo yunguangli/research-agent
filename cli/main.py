@@ -6,6 +6,7 @@ from typing import Annotated
 import typer
 from rich.markup import escape
 
+from cli.clean import build_plan, execute as execute_clean
 from cli.display import console
 from cli.models import AnalystType, AssetType
 from cli.prompts import filter_analysts_for_asset_type, parse_analysts
@@ -48,6 +49,39 @@ def analyze(
         "--clear-checkpoints",
         help="Delete all saved checkpoints before running (force fresh start).",
     ),
+    clean: str = typer.Option(
+        None,
+        "--clean",
+        metavar="TICKER",
+        help="Delete ONE stock's old reports/logs, fundamentals cache, internal "
+        "forecast-model cache and checkpoints, then exit. "
+        "Example: TradingAgents --clean 2383.TT",
+    ),
+    clean_dry_run: bool = typer.Option(
+        False,
+        "--clean-dry-run",
+        help="With --clean, list what would be removed; delete nothing.",
+    ),
+    purge: bool = typer.Option(
+        False,
+        "--purge",
+        help="With --clean, permanently delete the new trash instead of keeping it.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        help="Answer yes to the --clean confirmation; required when stdin is not a TTY.",
+    ),
+    keep_cache: bool = typer.Option(
+        False,
+        "--keep-cache",
+        help="With --clean, keep that stock's fundamentals report cache.",
+    ),
+    keep_model: bool = typer.Option(
+        False,
+        "--keep-model",
+        help="With --clean, keep that stock's internal forecast-model cache.",
+    ),
     portfolio: str = typer.Option(
         None,
         "--portfolio",
@@ -79,6 +113,27 @@ def analyze(
         help="production | comparison | replay. comparison and replay are diagnostic: the "
         "report is labelled and the decision is not written to the memory log.",
     ),
+    fundamentals_review: bool | None = typer.Option(
+        None,
+        "--fundamentals-review/--no-fundamentals-review",
+        help="Run a second LLM to fact-check and proofread the Fundamentals report. "
+        "Omit to answer the interactive question.",
+    ),
+    fundamentals_review_provider: str = typer.Option(
+        None,
+        "--fundamentals-review-provider",
+        help="Provider for the second Fundamentals LLM; defaults to the deep tier.",
+    ),
+    fundamentals_review_llm: str = typer.Option(
+        None,
+        "--fundamentals-review-llm",
+        help="Model ID for the second Fundamentals LLM; defaults to the deep model.",
+    ),
+    fundamentals_review_backend_url: str = typer.Option(
+        None,
+        "--fundamentals-review-backend-url",
+        help="Endpoint for the second Fundamentals LLM, when it differs from the main one.",
+    ),
     log_level: str = typer.Option(
         "WARNING", "--log-level",
         help="Level for <results_dir>/<ticker>/<date>/run.log (DEBUG, INFO, WARNING, ERROR).",
@@ -89,6 +144,41 @@ def analyze(
     Flags answer their questions; with provider, models, depth and language also
     set through TRADINGAGENTS_* variables, the run asks nothing.
     """
+    if clean_dry_run and not clean:
+        console.print("[red]--clean-dry-run needs --clean TICKER.[/red]")
+        raise typer.Exit(code=1)
+    if purge and not clean:
+        console.print("[red]--purge needs --clean TICKER; nothing global is deleted.[/red]")
+        raise typer.Exit(code=1)
+    if clean:
+        try:
+            plan = build_plan(
+                DEFAULT_CONFIG,
+                clean,
+                keep_cache=keep_cache,
+                keep_model=keep_model,
+            )
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from None
+        for line in plan.describe():
+            console.print(line)
+        if clean_dry_run:
+            raise typer.Exit(code=0)
+        code = execute_clean(plan, purge=purge, yes=yes)
+        if code != 0:
+            console.print(
+                "[red]Clean failed or was cancelled; check permissions and "
+                "pass --yes for an unattended run.[/red]"
+            )
+            raise typer.Exit(code=code)
+        console.print(
+            "[yellow]Cleaned old reports/logs for "
+            f"{plan.ticker}"
+            + (" (purged)." if purge else " (moved to results_dir/_trash).")
+            + "[/yellow]"
+        )
+        raise typer.Exit(code=0)
     if ctx.invoked_subcommand is not None:
         return
     if clear_checkpoints:
@@ -113,7 +203,11 @@ def analyze(
 
     try:
         flags = {"ticker": ticker, "date": date, "analysts": analysts, "save": save,
-                 "show": show, "html": html, "run_purpose": run_purpose}
+                 "show": show, "html": html, "run_purpose": run_purpose,
+                 "fundamentals_review": fundamentals_review,
+                 "fundamentals_review_provider": fundamentals_review_provider,
+                 "fundamentals_review_llm": fundamentals_review_llm,
+                 "fundamentals_review_backend_url": fundamentals_review_backend_url}
         run_analysis(checkpoint=checkpoint, portfolio=portfolio_context, flags=flags,
                      log_level=log_level)
     except _NO_CONSOLE_ERRORS:

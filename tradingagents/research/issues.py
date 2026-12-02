@@ -53,6 +53,85 @@ def _driver_issues(spec: ModelSpec) -> list[Issue]:
     return issues
 
 
+def _capacity_issues(spec: ModelSpec) -> list[Issue]:
+    """Volume must not exceed capacity x utilisation; missing evidence is named."""
+    issues: list[Issue] = []
+    for bridge in spec.bridges:
+        for line in bridge.lines:
+            text = " ".join((
+                str(line.basis or ""),
+                str(line.shocked_input or ""),
+                str(line.economic_driver_id or ""),
+                str(line.label or ""),
+            )).lower()
+            if "volume" not in text and "capacity" not in text:
+                continue
+            if (
+                line.volume_units is None
+                or line.capacity_units is None
+                or line.utilization is None
+            ):
+                issues.append(Issue(
+                    "capacity_utilisation",
+                    "material",
+                    f"CAPACITY_UTILISATION_UNVERIFIED: {line.label} has no numeric "
+                    "volume, capacity and utilisation; the ceiling cannot be tested",
+                    [line.label],
+                ))
+                continue
+            ceiling = float(line.capacity_units) * float(line.utilization)
+            if float(line.volume_units) > ceiling * (1 + 1e-6):
+                issues.append(Issue(
+                    "capacity_utilisation",
+                    "material",
+                    f"VOLUME_EXCEEDS_CAPACITY: {line.label} volume "
+                    f"{line.volume_units:g} > capacity {line.capacity_units:g} x "
+                    f"utilisation {line.utilization:g} = {ceiling:g}",
+                    [line.label],
+                ))
+    return issues
+
+
+def _residual_issues(spec: ModelSpec) -> list[Issue]:
+    """A residual plug is labelled and capped as a share of its bridge."""
+    issues: list[Issue] = []
+    for bridge in spec.bridges:
+        total = abs(float(bridge.total or 0))
+        for line in bridge.lines:
+            if not line.residual:
+                continue
+            share = abs(float(line.value or 0)) / total if total else 0.0
+            if share > 0.25:
+                issues.append(Issue(
+                    "residual_plug",
+                    "material",
+                    f"RESIDUAL_PLUG_TOO_LARGE: {line.label} is {share:.0%} of the "
+                    f"{bridge.metric} bridge {bridge.target_period}; cap is 25%",
+                    [line.label],
+                ))
+            else:
+                issues.append(Issue(
+                    "residual_plug",
+                    "material",
+                    f"RESIDUAL_PLUG: {line.label} ({share:.0%} of the "
+                    f"{bridge.metric} bridge {bridge.target_period})",
+                    [line.label],
+                ))
+    return issues
+
+
+def _seasonality_issues(spec: ModelSpec) -> list[Issue]:
+    if spec.quarterly_plan and not str(spec.seasonality_source or "").strip():
+        return [Issue(
+            "seasonality",
+            "material",
+            "DEFAULT_SEASONALITY_UNVALIDATED: the quarterly plan states no seasonality "
+            "source, so the split is a default assumption",
+            ["quarterly plan"],
+        )]
+    return []
+
+
 def collect(spec: ModelSpec) -> list[Issue]:
     """Every deterministic issue the *current* spec carries."""
     issues: list[Issue] = []
@@ -61,6 +140,9 @@ def collect(spec: ModelSpec) -> list[Issue]:
     for message in shares.basis_warnings(spec):
         issues.append(Issue("share_basis", "material", message, ["share basis"]))
     issues.extend(_driver_issues(spec))
+    issues.extend(_capacity_issues(spec))
+    issues.extend(_residual_issues(spec))
+    issues.extend(_seasonality_issues(spec))
     for warning in spec.warnings:
         if "commissioned in" in warning:
             issues.append(Issue("commissioning", "material", warning, ["segment timing"]))

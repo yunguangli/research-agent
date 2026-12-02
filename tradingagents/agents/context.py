@@ -309,6 +309,45 @@ def case_availability(state: Mapping[str, Any]) -> str:
     )
 
 
+def controlling_price_block(state: Mapping[str, Any]) -> str:
+    """The one price the valuation and every level claim must use."""
+    price = state.get("research_price")
+    if price is None:
+        return ""
+    source = str(state.get("price_source") or "unclassified")
+    as_of = str(state.get("price_as_of") or "")
+    session = str(state.get("price_session") or "")
+    text = (
+        "\n\nCONTROLLING PRICE FOR VALUATION: "
+        f"{float(price):,.0f} ({source}"
+        + (f", as of {as_of}" if as_of else "")
+        + (f", {session}" if session else "")
+        + "). Use this price for fair value, P/E, targets and every percentage "
+        "distance. Do not substitute a vendor close or a different session print."
+    )
+    intraday = state.get("intraday_price")
+    if intraday:
+        text += (
+            f" The intraday print of {float(intraday):,.0f}"
+            + (f" ({state.get('intraday_as_of')})" if state.get("intraday_as_of") else "")
+            + " is timing evidence only, not the valuation price."
+        )
+    return text
+
+
+def technical_evidence_block(state: Mapping[str, Any], max_chars: int = 5000) -> str:
+    """Verified technical evidence ids and levels, for every deciding agent."""
+    raw = str(state.get("technical_evidence") or "").strip()
+    block = (
+        "\n\nVERIFIED TECHNICAL EVIDENCE (stable ids; use these levels and "
+        "do not invent another average, ATR, oscillator, relative-return or beta "
+        "reading):\n"
+        + raw[:max_chars]
+        if raw else ""
+    )
+    return block
+
+
 def source_facts_block(state: Mapping[str, Any]) -> str:
     """Verified reported/guided facts, kept even when the model is unavailable."""
     text = str(state.get("source_facts") or "").strip()

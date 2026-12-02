@@ -146,3 +146,59 @@ def test_a_missing_corpus_manifest_on_one_side_is_unknown(tmp_path):
     status, reason = _check(path, tmp_path, corpus=corpus)
     assert status == provenance.UNKNOWN
     assert "corpus manifest" in reason
+
+def test_a_source_newer_than_the_model_is_incompatible(tmp_path):
+    """A document published after the model's as-of date cannot be in that model."""
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    manifest = {
+        "documents": [{
+            "document_id": "doc-a",
+            "content_hash": "1",
+            "published_at": "2026-11-24",
+            "doc_type": "transcript",
+            "excluded": False,
+        }]
+    }
+    (corpus / "_corpus_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    path = _spec(tmp_path, corpus=corpus)   # as_of 2026-11-02
+    status, reason = _check(path, tmp_path, corpus=corpus)
+    assert status == provenance.INCOMPATIBLE
+    assert "newer than the model" in reason
+    assert "2026-11-24" in reason
+
+
+def test_a_reference_output_does_not_invalidate_the_spec(tmp_path):
+    """A saved report in the corpus is an output, not a source dependency."""
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    manifest = {
+        "documents": [
+            {
+                "document_id": "doc-a",
+                "content_hash": "1",
+                "doc_type": "filing",
+                "excluded": False,
+            },
+            {
+                "document_id": "doc-report",
+                "content_hash": "old",
+                "doc_type": "reference_output",
+                "doc_quality": "reference_output",
+                "excluded": False,
+            },
+        ]
+    }
+    (corpus / "_corpus_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    path = _spec(tmp_path, corpus=corpus)
+
+    manifest["documents"][1]["content_hash"] = "new"
+    (corpus / "_corpus_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    status, _reason = _check(path, tmp_path, corpus=corpus)
+    assert status == provenance.COMPATIBLE

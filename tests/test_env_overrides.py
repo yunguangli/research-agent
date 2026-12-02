@@ -181,3 +181,22 @@ def test_vendor_env_is_ignored_when_unset(monkeypatch):
     config = _config_with_env(monkeypatch)
     assert config["data_vendors"]["core_stock_apis"] == "bloomberg,yfinance"
     assert config["tool_vendors"] == {}
+
+def test_fundamentals_review_env(monkeypatch):
+    config = _config_with_env(
+        monkeypatch,
+        TRADINGAGENTS_FUNDAMENTALS_REVIEW="true",
+        TRADINGAGENTS_FUNDAMENTALS_REVIEW_PROVIDER="openai",
+        TRADINGAGENTS_FUNDAMENTALS_REVIEW_LLM="gpt-review",
+        TRADINGAGENTS_FUNDAMENTALS_REVIEW_BACKEND_URL="https://review.invalid/v1",
+        TRADINGAGENTS_FUNDAMENTALS_REVIEW_TEMPERATURE="0.2",
+        TRADINGAGENTS_FUNDAMENTALS_REVIEW_MAX_TOOL_ROUNDS="4",
+        TRADINGAGENTS_FUNDAMENTALS_REVIEW_MAX_TOKENS="8192",
+    )
+    assert config["fundamentals_review_enabled"] is True
+    assert config["fundamentals_review_provider"] == "openai"
+    assert config["fundamentals_review_llm"] == "gpt-review"
+    assert config["fundamentals_review_backend_url"] == "https://review.invalid/v1"
+    assert config["fundamentals_review_temperature"] == 0.2
+    assert config["fundamentals_review_max_tool_rounds"] == 4
+    assert config["fundamentals_review_max_tokens"] == 8192

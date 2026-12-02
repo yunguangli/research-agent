@@ -1,4 +1,4 @@
-"""The interactive choices for a run: ticker, date, analysts, depth, provider and models."""
+﻿"""The interactive choices for a run: ticker, date, analysts, depth, provider and models."""
 
 import datetime
 import os
@@ -19,6 +19,7 @@ from cli.prompts import (
     ask_decision_horizon,
     ask_gemini_thinking_config,
     ask_glm_region,
+    ask_include_fundamentals_review,
     ask_minimax_region,
     ask_openai_reasoning_effort,
     ask_output_language,
@@ -35,6 +36,7 @@ from cli.prompts import (
     resolve_backend_url,
     select_analysts,
     select_deep_thinking_agent,
+    select_fundamentals_review_agent,
     select_llm_provider,
     select_research_depth,
     select_shallow_thinking_agent,
@@ -237,6 +239,7 @@ def _prompt_selections(prefs, flags):
         f"[green]Selected analysts:[/green] {', '.join(analyst.value for analyst in selected_analysts)}"
     )
 
+
     # Step 5: Research depth (skipped when both round counts are set via env).
     # Research depth maps to the debate + risk round counts; when both are
     # supplied through TRADINGAGENTS_MAX_DEBATE_ROUNDS / _MAX_RISK_ROUNDS we keep
@@ -329,19 +332,175 @@ def _prompt_selections(prefs, flags):
             selected_llm_provider, remembered.get("deep_think_llm")
         )
 
+    # Step 7b: optional second Fundamentals LLM. The second model reads the same
+    # corpus and the draft, returns findings, and the first model gets one
+    # revision pass. It is opt-in because it adds two LLM calls and document reads.
+    review_env = os.environ.get("TRADINGAGENTS_FUNDAMENTALS_REVIEW")
+    review_default = bool(DEFAULT_CONFIG.get("fundamentals_review_enabled", False))
+    if isinstance(prefs.get("fundamentals_review_enabled"), bool):
+        review_default = prefs["fundamentals_review_enabled"]
+    if review_env is not None:
+        review_default = bool(DEFAULT_CONFIG.get("fundamentals_review_enabled", False))
+        console.print(
+            "[green]✓ Fundamentals reviewer default from environment:[/green] "
+            + ("enabled" if review_default else "disabled")
+        )
+    has_fundamentals = any(
+        getattr(analyst, "value", analyst) == "fundamentals"
+        for analyst in selected_analysts
+    )
+    if flags.get("fundamentals_review") is not None:
+        fundamentals_review_enabled = bool(flags["fundamentals_review"]) and has_fundamentals
+        console.print(
+            "[green]✓ Fundamentals reviewer from --fundamentals-review/--no-fundamentals-review:[/green] "
+            + ("enabled" if fundamentals_review_enabled else "disabled")
+        )
+    elif not has_fundamentals:
+        fundamentals_review_enabled = False
+    elif sys.stdin and sys.stdin.isatty():
+        console.print(
+            create_question_box(
+                "Step 7b: Fundamentals Reviewer",
+                "Add a second LLM to fact-check and proofread the Fundamentals "
+                "report? It pre-reads the corpus, returns findings, and the analyst "
+                "gets one revision pass. It adds a pre-read, a review and a revision, "
+                "plus document reads. Use a long-context reviewer model; the draft "
+                "is sent in full.",
+            )
+        )
+        fundamentals_review_enabled = ask_include_fundamentals_review(review_default)
+    else:
+        fundamentals_review_enabled = review_default
+
+    review_provider = None
+    review_model = None
+    review_backend_url = None
+    if fundamentals_review_enabled:
+        quick_provider = str(
+            DEFAULT_CONFIG.get("quick_think_provider") or selected_llm_provider
+        ).lower()
+        deep_provider = str(
+            DEFAULT_CONFIG.get("deep_think_provider") or selected_llm_provider
+        ).lower()
+        default_review_provider = deep_provider
+        default_review_backend_url = (
+            backend_url
+            if default_review_provider == selected_llm_provider.lower()
+            else DEFAULT_CONFIG.get("deep_think_backend_url")
+        )
+        review_provider_env = os.environ.get("TRADINGAGENTS_FUNDAMENTALS_REVIEW_PROVIDER")
+        review_model_env = os.environ.get("TRADINGAGENTS_FUNDAMENTALS_REVIEW_LLM")
+        review_url_env = os.environ.get("TRADINGAGENTS_FUNDAMENTALS_REVIEW_BACKEND_URL")
+        provider_override = (
+            flags.get("fundamentals_review_provider")
+            or review_provider_env
+        )
+        remembered_provider = (
+            str(prefs.get("fundamentals_review_provider") or "").lower()
+            if prefs
+            else ""
+        )
+        if provider_override:
+            review_provider = str(provider_override).lower()
+            review_backend_url = (
+                flags.get("fundamentals_review_backend_url")
+                or review_url_env
+                or (
+                    prefs.get("fundamentals_review_backend_url")
+                    if remembered_provider == review_provider
+                    else None
+                )
+                or (backend_url if review_provider == selected_llm_provider.lower() else None)
+                or (default_review_backend_url if review_provider == deep_provider else None)
+            )
+        else:
+            if sys.stdin and sys.stdin.isatty():
+                console.print(
+                    create_question_box(
+                        "Step 7b: Fundamentals Reviewer Model",
+                        "Choose the reviewer's provider and endpoint. The remembered "
+                        "provider is preselected; choose another for a genuinely "
+                        "independent review.",
+                    )
+                )
+                review_provider, review_url = select_llm_provider(
+                    remembered_provider or default_review_provider
+                )
+                review_provider = review_provider.lower()
+                review_backend_url = (
+                    review_url
+                    if review_provider != selected_llm_provider.lower()
+                    else backend_url
+                )
+                if (
+                    review_provider == deep_provider
+                    and DEFAULT_CONFIG.get("deep_think_backend_url")
+                ):
+                    review_backend_url = DEFAULT_CONFIG["deep_think_backend_url"]
+            else:
+                review_provider = remembered_provider or default_review_provider
+                review_backend_url = (
+                    prefs.get("fundamentals_review_backend_url")
+                    if remembered_provider == review_provider
+                    and prefs.get("fundamentals_review_backend_url")
+                    else default_review_backend_url
+                )
+
+        if review_provider == "openai_compatible" and not review_backend_url:
+            remembered_url = (
+                prefs.get("fundamentals_review_backend_url")
+                if remembered_provider == review_provider
+                else None
+            )
+            review_backend_url = prompt_openai_compatible_url(remembered_url)
+        if review_provider == "ollama":
+            confirm_ollama_endpoint(review_backend_url)
+
+        model_override = flags.get("fundamentals_review_llm") or review_model_env
+        remembered_model = (
+            prefs.get("fundamentals_review_llm")
+            if prefs and remembered_provider == review_provider
+            else None
+        )
+        if model_override:
+            review_model = str(model_override)
+        elif sys.stdin and sys.stdin.isatty():
+            review_model = select_fundamentals_review_agent(
+                review_provider, remembered_model or selected_deep_thinker
+            )
+        else:
+            review_model = remembered_model or selected_deep_thinker
+
+        if review_provider not in {selected_llm_provider.lower(), quick_provider, deep_provider}:
+            ensure_signed_in(review_provider)
+            ensure_api_key(review_provider)
+            check_endpoint(review_provider, review_backend_url)
+        if review_provider == selected_llm_provider.lower() and review_model == selected_shallow_thinker:
+            console.print(
+                "[yellow]The reviewer uses the same model as the analyst; "
+                "review independence is limited.[/yellow]"
+            )
+        console.print(
+            f"[green]✓ Fundamentals reviewer:[/green] {review_provider}/{review_model}"
+        )
+    else:
+        console.print("[green]✓ Fundamentals reviewer:[/green] disabled")
+
     # Step 8: Provider-specific reasoning/thinking configuration. Each knob is
     # settable via its TRADINGAGENTS_* env var; when that var is set (or the
     # provider itself came from env) the prompt is skipped and the configured
     # value is used — same env-precedence rule as the steps above. None = each
     # provider's own default.
     thinking_level = None
+    openai_effort = None
     reasoning_effort = None
     anthropic_effort = None
 
     provider_lower = selected_llm_provider.lower()
     if provider_from_env:
         thinking_level = DEFAULT_CONFIG["google_thinking_level"]
-        reasoning_effort = DEFAULT_CONFIG["openai_reasoning_effort"]
+        openai_effort = DEFAULT_CONFIG["openai_reasoning_effort"]
+        reasoning_effort = DEFAULT_CONFIG["reasoning_effort"]
         anthropic_effort = DEFAULT_CONFIG["anthropic_effort"]
     elif provider_lower == "google":
         thinking_level = thinking_value_or_prompt(
@@ -350,11 +509,20 @@ def _prompt_selections(prefs, flags):
             "Configure Gemini thinking mode", ask_gemini_thinking_config,
         )
     elif provider_lower in REASONING_EFFORT_PROVIDERS:
-        reasoning_effort = thinking_value_or_prompt(
-            "TRADINGAGENTS_OPENAI_REASONING_EFFORT", "openai_reasoning_effort",
-            "Reasoning effort", "Step 8: Reasoning Effort",
-            "Configure OpenAI reasoning effort level", ask_openai_reasoning_effort,
-        )
+        if provider_lower in ("openai", "chatgpt"):
+            openai_effort = thinking_value_or_prompt(
+                "TRADINGAGENTS_OPENAI_REASONING_EFFORT", "openai_reasoning_effort",
+                "Reasoning effort", "Step 8: Reasoning Effort",
+                "Configure reasoning effort level", ask_openai_reasoning_effort,
+            )
+        else:
+            # OpenRouter reads the provider-neutral key; writing the OpenAI one
+            # here silently discarded the answer.
+            reasoning_effort = thinking_value_or_prompt(
+                "TRADINGAGENTS_REASONING_EFFORT", "reasoning_effort",
+                "Reasoning effort", "Step 8: Reasoning Effort",
+                "Configure reasoning effort level", ask_openai_reasoning_effort,
+            )
     elif provider_lower == "anthropic":
         anthropic_effort = thinking_value_or_prompt(
             "TRADINGAGENTS_ANTHROPIC_EFFORT", "anthropic_effort",
@@ -393,8 +561,13 @@ def _prompt_selections(prefs, flags):
         "backend_url": backend_url,
         "quick_think_llm": selected_shallow_thinker,
         "deep_think_llm": selected_deep_thinker,
+        "fundamentals_review_enabled": fundamentals_review_enabled,
+        "fundamentals_review_provider": review_provider,
+        "fundamentals_review_llm": review_model,
+        "fundamentals_review_backend_url": review_backend_url,
         "google_thinking_level": thinking_level,
-        "openai_reasoning_effort": reasoning_effort,
+        "openai_reasoning_effort": openai_effort,
+        "reasoning_effort": reasoning_effort,
         "anthropic_effort": anthropic_effort,
         "output_language": output_language,
     }

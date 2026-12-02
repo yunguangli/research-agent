@@ -12,6 +12,7 @@ spec's own sections, so a forecast cannot be relabelled by prose.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -35,11 +36,11 @@ CLASS_LABELS = {
 
 _METRICS = ("revenue", "operating_profit", "ordinary_profit", "net_profit", "eps")
 _GUIDANCE = re.compile(
-    r"\b(?:company|management)(?:'s)?\s+(?:guidance|commitments?)\b|\bguidance\b|"
+    r"\b(?:company|management)(?:'s)?\s+(?:guidance|guided|commitments?)\b|\bguidance\b|"
     r"\bverified consensus\b|\bcompany commitments?\b|\bcommitments?\b",
     re.IGNORECASE,
 )
-_SOURCE_WORD = re.compile(r"guidance|commitments?|verified consensus", re.IGNORECASE)
+_SOURCE_WORD = re.compile(r"guidance|guided|commitments?|verified consensus", re.IGNORECASE)
 _HURDLE = re.compile(
     r"\b(?:beat|miss|upgrade|downgrade|catalyst|hurdle|clear|clears|cleared)\b", re.IGNORECASE
 )
@@ -57,6 +58,28 @@ _SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
 # elsewhere in the sentence ("implies 762.1 to reach guidance of 1,375") is not
 # a mislabelled guidance figure.
 _RADIUS = 12
+
+# A beat/miss claim needs a benchmark word and a comparison verb. The negation
+# pattern is checked first: "a consensus beat cannot be established" is a
+# disclosure, not a claim, and must not produce a finding.
+_BEAT = re.compile(
+    r"\b(?:beat|beats|beaten|miss|missed|misses|ahead of|behind|"
+    r"exceed(?:ed|s)?|short of|upgrade(?:d|s)?|downgrade(?:d|s)?)\b",
+    re.IGNORECASE,
+)
+_BENCHMARK_CLAIM = re.compile(
+    r"\bbenchmarks?\b|\bconsensus\b|\bguidance\b|\bcompany commitments?\b",
+    re.IGNORECASE,
+)
+_NOT_ESTABLISHED = re.compile(
+    r"\b(?:cannot|can't|can not|not|no|isn't|wasn't|unable|without)\b"
+    r"[^.]{0,60}\b(?:established|available|comparable|known|determined|possible)\b",
+    re.IGNORECASE,
+)
+_PERIOD = re.compile(
+    r"\b(?:FY\s?\d{1,2}/\d{4}|FY\s?\d{4}|[QH][1-4]\s?(?:FY)?\s?\d{2,4}|\d{4})\b",
+    re.IGNORECASE,
+)
 
 SOURCE_TYPES = (
     "company_reported", "management_comment", "primary_calculation",
@@ -142,15 +165,77 @@ def classify_inputs(spec) -> list[ClassifiedValue]:
     return rows
 
 
+def derived_guidance(spec) -> bool:
+    """Whether the spec's annual guidance row was constructed from actuals + a guided quarter."""
+    warnings = getattr(spec, "warnings", None) or []
+    return any(
+        "guidance row is derived" in str(warning).lower()
+        or "did not publish an explicit" in str(warning).lower()
+        for warning in warnings
+    )
+
+
+def guidance_records(spec) -> list[dict]:
+    """Structured guidance records the model actually holds.
+
+    A record is a figure the company itself guided, with the period and metric
+    it belongs to. The annual ``guidance`` block is the primary source; when the
+    builder left it empty but the quarterly block carries a guided quarter, that
+    quarter is a guidance record too. The Benchmark line and every guidance
+    claim are generated from this list, so an empty annual block can no longer
+    read as "the company issued no guidance" while the text cites a guided
+    quarter.
+    """
+    records: list[dict] = []
+    for basis, block in (
+        ("annual", getattr(spec, "guidance", None) or {}),
+        ("quarterly", getattr(spec, "quarterly", None) or {}),
+    ):
+        for label, financials in block.items():
+            for metric in _METRICS:
+                value = financials.get(metric) if hasattr(financials, "get") else None
+                if value is not None:
+                    records.append({
+                        "period": str(label),
+                        "metric": metric,
+                        "value": float(value),
+                        "basis": basis,
+                    })
+    return records
+
+
 def benchmark_statement(spec) -> str:
     """The visible statement of whether the benchmark is company-issued or modelled."""
-    if spec.guidance and spec.forecast:
+    records = guidance_records(spec)
+    quarterly = [row for row in records if row["basis"] == "quarterly"]
+    derived = derived_guidance(spec)
+    if spec.guidance and spec.forecast and derived:
+        text = (
+            "Benchmark: management's quarterly guidance is company-issued; the annual "
+            "guidance row is a model-derived construction from reported actuals plus that "
+            "guided quarter, not company-issued annual guidance. The model's forecast is an "
+            "agent forecast (AGENT_FORECAST)."
+        )
+    elif spec.guidance and spec.forecast:
         text = (
             "Benchmark: company-issued guidance for the guided period; the model's forecast "
             "is an agent forecast (AGENT_FORECAST), not company guidance."
         )
+    elif spec.guidance and derived:
+        text = (
+            "Benchmark: management's quarterly guidance is company-issued; the annual row "
+            "is a model-derived construction, not company-issued annual guidance."
+        )
     elif spec.guidance:
         text = "Benchmark: company-issued guidance (COMPANY_GUIDANCE)."
+    elif quarterly and spec.forecast:
+        text = (
+            "Benchmark: management's quarterly guidance is company-issued for the guided "
+            "quarters; no annual guidance is recorded in this model, so the annual forecast "
+            "is an agent forecast (AGENT_FORECAST)."
+        )
+    elif quarterly:
+        text = "Benchmark: management's quarterly guidance is company-issued (COMPANY_GUIDANCE)."
     elif spec.forecast:
         text = (
             "Benchmark: internally modelled forecast (AGENT_FORECAST); the company issued no "
@@ -198,8 +283,151 @@ def _guidance_window(sentence: str) -> str:
 
 
 def _with_sentence(message: str, sentence: str) -> str:
-    text = " ".join(sentence.split())
+    """Quote the offending sentence with the internal model marks unwrapped.
+
+    A finding is shown in the header and the audit table, so a raw ``[[71.5]]``
+    mark would leak into the investor report and fail renderer validation.
+    """
+    from .audit import strip_marks
+
+    text = " ".join(strip_marks(sentence).split())
     return f"{message}: \"{text[:180]}\""
+
+
+def _as_record(row) -> dict | None:
+    """A benchmark record as a plain dict, from a dict or a dataclass."""
+    if isinstance(row, dict):
+        return row
+    to_dict = getattr(row, "to_dict", None)
+    if callable(to_dict):
+        try:
+            value = to_dict()
+        except Exception:  # pragma: no cover - defensive
+            return None
+        return value if isinstance(value, dict) else None
+    return None
+
+
+def _spec_attr(spec, name: str):
+    if isinstance(spec, dict):
+        return spec.get(name)
+    return getattr(spec, name, None)
+
+
+def _records_from_spec(spec) -> list[dict] | None:
+    """Build benchmark records from a spec's own guidance and consensus.
+
+    ``None`` when the object is not a spec at all (the feature is not tracked);
+    otherwise a list, empty when the spec genuinely holds no guidance.
+    """
+    if isinstance(spec, dict):
+        return None
+    if not (
+        hasattr(spec, "guidance")
+        or hasattr(spec, "forecast")
+        or hasattr(spec, "consensus")
+    ):
+        return None
+    unit = str(_spec_attr(spec, "unit") or "")
+    currency = str(_spec_attr(spec, "currency") or "")
+    records: list[dict] = []
+    for row in guidance_records(spec):
+        records.append({
+            "benchmark_type": "GUIDANCE",
+            "value": row["value"],
+            "period": row["period"],
+            "unit": unit,
+            "currency": currency,
+            "source_ref": "company guidance",
+        })
+    consensus = _spec_attr(spec, "consensus")
+    periods = getattr(consensus, "periods", None) if consensus is not None else None
+    source = getattr(consensus, "source", "") if consensus is not None else ""
+    for label, period in (periods or {}).items():
+        for _metric, value in (period or {}).items():
+            if value is not None:
+                records.append({
+                    "benchmark_type": "CONSENSUS",
+                    "value": float(value),
+                    "period": str(label),
+                    "unit": unit,
+                    "currency": currency,
+                    "source_ref": str(source or "consensus"),
+                })
+    return records
+
+
+def _benchmark_records(spec_or_state) -> list[dict] | None:
+    """The stored benchmark registry, or ``None`` when the feature is not tracked.
+
+    ``None`` means no registry was supplied, so a beat/miss claim cannot be
+    judged. An empty list means the registry is tracked and genuinely empty, so
+    a claim is a finding. A JSON string is decoded; a ``{"records": [...]}``
+    wrapper is unwrapped.
+    """
+    missing = object()
+    if spec_or_state is None:
+        return None
+    if isinstance(spec_or_state, dict):
+        raw = spec_or_state.get("benchmark_records", missing)
+    elif hasattr(spec_or_state, "benchmark_records"):
+        raw = getattr(spec_or_state, "benchmark_records", None)
+    else:
+        raw = missing
+    if raw is missing:
+        return _records_from_spec(spec_or_state)
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(raw, dict):
+        raw = raw.get("records") or raw.get("benchmarks") or []
+    if not isinstance(raw, list):
+        return None
+    return [record for record in (_as_record(row) for row in raw) if record]
+
+
+def _record_matches(sentence: str, records: list[dict]) -> bool:
+    """Whether a stored record supports the sentence's benchmark claim."""
+    lowered = sentence.lower()
+    for record in records:
+        period = str(record.get("period") or "").strip()
+        if period and period.lower() in lowered:
+            return True
+    # No period is named in the sentence, so any stored record can satisfy it.
+    return not _PERIOD.search(sentence)
+
+
+def benchmark_findings(text: str, spec_or_state=None) -> list[str]:
+    """Beat/miss claims with no stored, source-referenced benchmark.
+
+    A claim is satisfied only when a stored benchmark record's period appears in
+    the sentence (or the sentence names no period and a record exists). A
+    negated or unestablished disclosure is not a claim and is left alone. With
+    no registry at all (``None``) the check is silent, because the feature is
+    not tracked.
+    """
+    records = _benchmark_records(spec_or_state)
+    if records is None:
+        return []
+    findings: list[str] = []
+    for sentence in _SENTENCE.split(text or ""):
+        if not sentence.strip():
+            continue
+        if not _BEAT.search(sentence) or not _BENCHMARK_CLAIM.search(sentence):
+            continue
+        if _NOT_ESTABLISHED.search(sentence):
+            continue
+        if records and _record_matches(sentence, records):
+            continue
+        findings.append(_with_sentence(
+            "a beat/miss claim has no stored, source-referenced benchmark",
+            sentence,
+        ))
+    return list(dict.fromkeys(findings))
 
 
 def claim_findings(text: str, spec) -> list[str]:
@@ -212,6 +440,10 @@ def claim_findings(text: str, spec) -> list[str]:
     """
     rows = classify_inputs(spec)
     guidance_values = {row.value for row in rows if row.source_class == COMPANY_GUIDANCE}
+    # Quarterly guidance is a structured company record too. Without it, a text
+    # that correctly cites a guided quarter would be reported as "the model
+    # contains no guidance" while the Benchmark line simultaneously denied it.
+    guidance_values |= {row["value"] for row in guidance_records(spec)}
     forecast_values = {row.value for row in rows if row.source_class == AGENT_FORECAST}
     if not guidance_values and not forecast_values:
         return []

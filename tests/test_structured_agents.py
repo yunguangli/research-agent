@@ -901,6 +901,32 @@ def test_the_trader_retries_once_then_remains_advisory():
 
 
 @pytest.mark.unit
+def test_the_trader_uses_a_plain_json_answer_before_advisory():
+    from langchain_core.messages import AIMessage
+
+    payload = {
+        "new_investor_action": "Wait",
+        "holder_action": "Hold",
+        "entry_condition": "A close above the 50-day average on volume.",
+        "deterioration_condition": "A close below the 200-day average.",
+        "evidence_ids": ["tech_close_below_50sma"],
+        "confidence": "Medium",
+    }
+    structured = MagicMock()
+    structured.invoke.side_effect = ValueError("no parsed result")
+    llm = MagicMock()
+    llm.with_structured_output.return_value = structured
+    llm.invoke.return_value = AIMessage(
+        "Here is the object:\n```json\n" + str(payload).replace("'", '"') + "\n```"
+    )
+
+    result = create_trader(llm)(_make_trader_state())
+
+    assert result["trader_status"] == "structured"
+    assert "50-day average" in result["trader_investment_plan"]
+
+
+@pytest.mark.unit
 def test_the_trader_recovers_on_the_second_structured_attempt():
     proposal = TraderProposal(
         new_investor_action=NewInvestorAction.INITIATE, holder_action=HolderAction.ADD,
@@ -917,3 +943,63 @@ def test_the_trader_recovers_on_the_second_structured_attempt():
     assert structured.invoke.call_count == 2
     assert result["trader_status"] == "structured"
     assert "**New Investor Action**: Initiate" in result["trader_investment_plan"]
+
+@pytest.mark.unit
+def test_pm_audit_conditions_use_the_structured_decision():
+    """The PM should not have to repeat conditions in the audit dict."""
+    from tradingagents.agents.managers.portfolio_manager import _audit_conditions
+    from tradingagents.agents.schemas import RatingChangeTrigger
+
+    decision = PortfolioDecision(
+        rating=PortfolioRating.BUY,
+        executive_summary="s",
+        investment_thesis="t",
+        time_horizon="3-6 months",
+        thesis_invalidation=["gross margin below 36%"],
+        rating_change_triggers=[
+            RatingChangeTrigger(
+                direction="UPGRADE",
+                metric="gross margin",
+                comparator="ABOVE",
+                threshold=39,
+                unit="%",
+                period="Q1 2027",
+            ),
+            RatingChangeTrigger(
+                direction="DOWNGRADE",
+                metric="gross margin",
+                comparator="BELOW",
+                threshold=36,
+                unit="%",
+                period="Q4 2026",
+            ),
+        ],
+    )
+    conditions = _audit_conditions(decision, {"decision_horizon": "3-6 months"})
+    assert conditions["horizon"] == "3-6 months"
+    assert any(
+        "gross margin ABOVE 39%" in text
+        for text in conditions["confirmation_conditions"]
+    )
+    assert "gross margin below 36%" in conditions["invalidation_conditions"]
+    assert any(
+        "gross margin BELOW 36%" in text
+        for text in conditions["invalidation_conditions"]
+    )
+
+@pytest.mark.unit
+def test_a_sizing_disclaimer_is_moved_out_of_downgrade_evidence():
+    from tradingagents.agents.managers.portfolio_manager import _move_sizing_disclaimers
+
+    decision = PortfolioDecision(
+        rating=PortfolioRating.HOLD,
+        executive_summary="s",
+        investment_thesis="t",
+        downgrade_evidence=[
+            "Exposure guidance is qualitative: no exact position size can be "
+            "determined without portfolio weight, cost basis or mandate."
+        ],
+    )
+    _move_sizing_disclaimers(decision)
+    assert decision.downgrade_evidence == []
+    assert "position size" in decision.position_size_constraint

@@ -326,20 +326,21 @@ def _prompt_custom_model_id() -> str:
     return _require_text("Enter model ID:", "Please enter a model ID.")
 
 
-def _select_model(provider: str, mode: str, default=None) -> str:
+def _select_model(provider: str, mode: str, default=None, label: str | None = None) -> str:
     """Select a model for the given provider and mode (quick/deep)."""
+    label = label or mode.title()
     listed = LISTED_LIVE.get(provider.lower())
     if listed is not None:
         return listed(mode, default)
 
     if provider.lower() == "azure":
         return _require_text(
-            f"Enter Azure deployment name ({mode}-thinking):",
+            f"Enter Azure deployment name ({label}):",
             "Please enter a deployment name.",
         )
 
     choice = questionary.select(
-        f"Select Your [{mode.title()}-Thinking LLM Engine]:",
+        f"Select Your [{label} LLM Engine]:",
         choices=[
             questionary.Choice(display, value=value)
             for display, value in get_model_options(provider, mode)
@@ -350,13 +351,18 @@ def _select_model(provider: str, mode: str, default=None) -> str:
     ).ask()
 
     if choice is None:
-        console.print(f"\n[red]No {mode} thinking llm engine selected. Exiting...[/red]")
+        console.print(f"\n[red]No {label} LLM engine selected. Exiting...[/red]")
         exit(1)
 
     if choice == "custom":
         return _prompt_custom_model_id()
 
     return choice
+
+
+def select_fundamentals_review_agent(provider, default=None) -> str:
+    """Select the second Fundamentals LLM (fact-check and proofread)."""
+    return _select_model(provider, "deep", default, label="Fundamentals Reviewer")
 
 
 def select_shallow_thinking_agent(provider, default=None) -> str:
@@ -739,6 +745,18 @@ def ensure_api_key(provider: str) -> str | None:
     os.environ[env_var] = key
     console.print(f"[green]Saved {env_var} to {env_path}[/green]")
     return key
+
+
+def ask_include_fundamentals_review(default: bool = False) -> bool:
+    """Ask whether to run the second Fundamentals LLM (review and revision)."""
+    answer = questionary.confirm(
+        "Add a second LLM to fact-check and proofread the Fundamentals report?",
+        default=bool(default),
+        style=_MENU_STYLE,
+    ).ask()
+    if answer is None:
+        return bool(default)
+    return bool(answer)
 
 
 def ask_decision_horizon(default: str | None = None) -> str:

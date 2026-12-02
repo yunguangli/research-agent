@@ -13,6 +13,7 @@ production claim.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 
 from .segments import TOP_DOWN_SENTENCE
@@ -20,6 +21,7 @@ from .segments import TOP_DOWN_SENTENCE
 MARKER = "SEGMENT_EVIDENCE:"
 STRUCTURED = "STRUCTURED"
 LEGACY_MARKDOWN_FALLBACK = "LEGACY_MARKDOWN_FALLBACK"
+REPORT_LIMITATION = "REPORT_LIMITATION"
 MISSING = "MISSING"
 
 NO_SEGMENT_DISCLOSURE = "NO_SEGMENT_DISCLOSURE"
@@ -280,6 +282,45 @@ def mark_retry_exhausted(evidence: SegmentEvidence, retry_findings: list[str] | 
         f"{SCHEMA_MISSING}: the block was absent or invalid after one focused retry"
     )
     return evidence
+
+
+_NO_SEGMENT_DISCLOSURE_PATTERNS = (
+    r"\bno segment (?:revenue|sales)(?: (?:or|and) (?:segment )?(?:operating )?profit)? (?:is|are) (?:not )?disclosed\b",
+    r"\bno segment (?:revenue|sales)\b.{0,40}\bno segment (?:operating )?profit\b",
+    r"\bno segment disclosure\b",
+    r"\b(?:does not|doesn't|did not) disclose segment (?:revenue|sales|operating profit|profit)\b",
+    r"\bsegment (?:revenue|sales)(?: and| or) (?:operating )?profit (?:is|are) not disclosed\b",
+    r"\bneither segment revenue nor (?:segment )?operating profit is disclosed\b",
+)
+_SEGMENT_INCOMPLETE_PATTERNS = (
+    r"\bsegment (?:operating profit|profitability)\b.{0,50}\b(?:not disclosed|not available|not reported|incomplete)\b",
+    r"\bdisclosed only as\b",
+    r"\bpercentage ranges?\b",
+    r"\bno segment-level profitability\b",
+    r"\bsegment data (?:is )?incomplete\b",
+)
+
+
+def infer_limitation_status(text: str) -> str:
+    """Read an explicit segment limitation from the analyst's own prose.
+
+    This is a last-resort deterministic fallback after the model's structured
+    retry failed. It records the limitation the report already states; it never
+    invents a segment row or a segment value. A report that does not state the
+    limitation still fails the schema gate.
+    """
+    normalized = " ".join(str(text or "").lower().split())
+    for sentence in re.split(r"(?<=[.!?])\s+", normalized):
+        if "segment" not in sentence:
+            continue
+        if any(re.search(pattern, sentence) for pattern in _NO_SEGMENT_DISCLOSURE_PATTERNS):
+            return NO_SEGMENT_DISCLOSURE
+    for sentence in re.split(r"(?<=[.!?])\s+", normalized):
+        if "segment" not in sentence:
+            continue
+        if any(re.search(pattern, sentence) for pattern in _SEGMENT_INCOMPLETE_PATTERNS):
+            return SEGMENT_DATA_INCOMPLETE
+    return ""
 
 
 def _dominant(facts: list[SegmentFact]) -> tuple[str, float, str] | None:

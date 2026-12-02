@@ -51,19 +51,37 @@ def unsettled_convertibles(spec: ModelSpec) -> bool:
     )
 
 
-def valuation_mode(spec: ModelSpec) -> str:
+def valuation_mode(spec: ModelSpec, price: float | None = None) -> str:
     """``debt``, ``assumed_converted`` or ``unknown`` for the convertible book.
 
-    Mixed treatments are resolved conservatively: any debt classification wins,
-    because including the instrument in debt is the stricter choice.
+    An explicit ``valuation_treatment`` wins. Without one, a convertible with a
+    conversion price is resolved deterministically against the current price:
+    in the money, it is assumed converted (shares added, face removed from debt);
+    out of the money, it is debt (face added, basic shares kept). A missing
+    conversion price, share count or face value stays ``unknown`` and blocks the
+    EV bridge rather than silently choosing a treatment. Mixed treatments are
+    resolved conservatively: any debt classification wins.
     """
-    treatments = {
-        str(item.valuation_treatment or "unknown").strip().lower()
-        for item in (
-            spec.capital_structure.convertibles
-            if spec.capital_structure is not None else []
-        )
-    }
+    convertibles = (
+        spec.capital_structure.convertibles
+        if spec.capital_structure is not None else []
+    )
+    treatments: set[str] = set()
+    for item in convertibles:
+        treatment = str(item.valuation_treatment or "unknown").strip().lower()
+        if treatment not in {"debt", "assumed_converted"}:
+            conversion_price = item.conversion_price
+            current = price if price is not None else spec.valuation.price
+            if conversion_price and current and item.face_value is not None:
+                if current >= float(conversion_price):
+                    treatment = (
+                        "assumed_converted" if item.shares_m is not None else "unknown"
+                    )
+                else:
+                    treatment = "debt"
+            else:
+                treatment = "unknown"
+        treatments.add(treatment)
     if "debt" in treatments:
         return "debt"
     if "assumed_converted" in treatments:
@@ -82,7 +100,7 @@ def treatment_conflicts(spec: ModelSpec) -> list[str]:
         return []
     from .shares import equity_value_basis, forecast_eps_basis
 
-    mode = valuation_mode(spec)
+    mode = valuation_mode(spec, spec.valuation.price)
     ev_basis = equity_value_basis(spec)
     pe_basis = forecast_eps_basis(spec)
     if mode == "debt" and ev_basis == pe_basis:

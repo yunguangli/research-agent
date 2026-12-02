@@ -32,7 +32,11 @@ _MARK = re.compile(r"\[\[([^\[\]\n]{1,80})\]\]")
 # A fused mark is never a figure, but the report must not show the brackets.
 _FUSED = re.compile(r"\[(\[[^\[\]\n]{1,80}\](?:\[[^\[\]\n]{1,80}\])+)\]")
 _PAIR = re.compile(r"\[[^\[\]\n]{1,80}\]")
-_CURRENCY = re.compile(r"[¥$€£]|\b(?:JPY|USD|EUR|GBP|CNY|KRW|TWD)\b", re.IGNORECASE)
+_CURRENCY_CODES = (
+    "USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD|HKD|SGD|CNY|TWD|KRW|INR|BRL|MXN|"
+    "ZAR|SEK|NOK|DKK|PLN|TRY|AED|SAR|ILS|THB|MYR|IDR|PHP|VND"
+)
+_CURRENCY = re.compile(rf"[¥$€£]|\b(?:{_CURRENCY_CODES})\b", re.IGNORECASE)
 # The minus that prose actually uses: ASCII, U+2212 MINUS SIGN, en dash.
 _SIGNED = re.compile(r"(?<![\w.])([-\u2212\u2013])\s?(?=\d)")
 _DATE_SPAN = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -607,7 +611,7 @@ _ENTITY_NUMBER = re.compile(
 )
 _RANGE = re.compile(r"\d[\d,]*(?:\.\d+)?\s?[–—-]\s*\d")     # 6,915–8,644: ambiguous
 _OPERAND = re.compile(
-    r"(?<![\w.])(?:[~≈]\s*)?(?:[¥$€£]\s*)?(?:(?:JPY|USD|EUR|GBP|CNY|KRW|TWD)\s+)?"
+    rf"(?<![\w.])(?:[~≈]\s*)?(?:[¥$€£]\s*)?(?:(?:{_CURRENCY_CODES})\s+)?"
     # The number must end in a digit: a trailing comma belongs to the sentence
     # ("…at 8,045, add on…"), and swallowing it hid the clause boundary that
     # stops 8,045 from being compared with the next clause's 8,622.
@@ -838,7 +842,26 @@ def grounding_findings(text: str, section: str = "Adversarial Reviewer") -> list
     return findings
 
 
-def terminology_findings(text: str, metrics, section: str, bridge_line_count: int = 0) -> list[Finding]:
+def _flow_throughs(model: ModelResult) -> list[float]:
+    """The per-line flow-through percentages an operating-profit bridge declares."""
+    values: list[float] = []
+    for bridge in getattr(model.spec, "bridges", []) or []:
+        if bridge.metric != "operating_profit":
+            continue
+        for line in bridge.lines:
+            formula = str(getattr(line, "formula", "") or "")
+            for match in re.finditer(r"x\s*~?\s*([\d.]+)\s*%", formula):
+                try:
+                    values.append(float(match.group(1)))
+                except ValueError:
+                    continue
+    return values
+
+
+def terminology_findings(
+    text: str, metrics, section: str, bridge_line_count: int = 0,
+    flow_throughs: list[float] | None = None,
+) -> list[Finding]:
     """Sentences that call an operating-profit growth rate an incremental margin."""
     growth = {
         round(row.op_growth * 100, 1)
@@ -879,6 +902,38 @@ def terminology_findings(text: str, metrics, section: str, bridge_line_count: in
         percentages = list(_INTERESTING_PCT.finditer(sentence))
         if not labels or not percentages:
             continue
+        if flow_throughs and "flow-through" not in sentence.lower():
+            matched = None
+            for pct in percentages:
+                try:
+                    value = float(pct.group(1))
+                except ValueError:
+                    continue
+                if any(abs(value - candidate) <= 1.0 for candidate in flow_throughs):
+                    matched = value
+                    break
+            if matched is not None:
+                context = " ".join(sentence.split())[:400]
+                if context not in seen:
+                    seen.add(context)
+                    total = (
+                        min(incremental, key=lambda item: abs(item - matched))
+                        if incremental else None
+                    )
+                    findings.append(
+                        Finding(
+                            section,
+                            matched,
+                            context,
+                            kind="definition",
+                            expected=(
+                                "this is a bridge-line flow-through, not the total "
+                                "incremental operating margin"
+                                + (f" ({total:.1f}%)" if total is not None else "")
+                            ),
+                        )
+                    )
+                continue
         for label in labels:
             # Only the percentage the word "incremental" labels: the nearest one,
             # either side ("97% incremental margin", "incremental margin of 39%").
@@ -1423,7 +1478,10 @@ def audit_state(
             text = _state_get(final_state, path)
             if isinstance(text, str) and text.strip():
                 findings.extend(
-                    terminology_findings(text, metrics, section, bridge_lines)
+                    terminology_findings(
+                        text, metrics, section, bridge_lines,
+                        flow_throughs=_flow_throughs(model),
+                    )
                 )
     return findings
 
@@ -1434,12 +1492,13 @@ def render(findings: list[Finding], stats: dict | None = None) -> str:
         finding
         for finding in findings
         if finding.kind not in {"relation", "percentage", "grounding", "terminology",
-                                "attribution", "computed", "evidence"}
+                                "definition", "attribution", "computed", "evidence"}
     ]
     relations = [finding for finding in findings if finding.kind == "relation"]
     percentages = [finding for finding in findings if finding.kind == "percentage"]
     grounding = [finding for finding in findings if finding.kind == "grounding"]
     terminology = [finding for finding in findings if finding.kind == "terminology"]
+    definitions = [finding for finding in findings if finding.kind == "definition"]
     attribution = [finding for finding in findings if finding.kind == "attribution"]
     computed = [finding for finding in findings if finding.kind == "computed"]
 
@@ -1560,6 +1619,22 @@ def render(findings: list[Finding], stats: dict | None = None) -> str:
             )
         if len(percentages) > 30:
             lines.append(f"| … | | | {len(percentages) - 30} more |")
+        blocks.append("\n".join(lines))
+
+    if definitions:
+        lines = [
+            f"{len(definitions)} sentence(s) name a bridge-line flow-through percentage as "
+            "an incremental margin. The figure is the line's own flow-through, not the "
+            "total incremental margin; this is a definition note, not a failed figure.",
+            "",
+            "| Section | The claim | Figure | What it is |",
+            "|---|---|---|---|",
+        ]
+        for finding in definitions[:20]:
+            lines.append(
+                f"| {finding.section} | {finding.context.replace('|', chr(92) + '|')} | "
+                f"{_fmt_number(finding.number)}% | {finding.expected} |"
+            )
         blocks.append("\n".join(lines))
 
     if terminology:

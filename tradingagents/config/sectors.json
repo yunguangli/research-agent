@@ -1,0 +1,9 @@
+{
+  "default": {
+    "base_case_rule": "min_fair_value",
+    "conflict_tolerance": 0.005,
+    "severity_operating_decline_pct": null,
+    "severity_margin_compression_bp": null
+  },
+  "sectors": {}
+}

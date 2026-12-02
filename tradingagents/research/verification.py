@@ -227,6 +227,8 @@ def decision_check(
     decision (``research/relevance.py``), not by a universal percentage.
     """
     result = CheckResult("DECISION_CHECK")
+    decisive = False
+    blocking = False
     normalized = _status(action)
     if not normalized and not audit and not corrections and not unresolved:
         result.outcome = NOT_APPLICABLE
@@ -235,15 +237,47 @@ def decision_check(
         return result
 
     if audit and audit.get("validation_passed") is False:
-        result.outcome = FAIL
-        reasons = audit.get("failure_reasons") or ["the decision audit did not pass"]
-        result.reasons.append("the decision audit failed: " + "; ".join(map(str, reasons)))
+        substantive = audit.get("substantive_failures")
+        if substantive is None:
+            substantive = audit.get("failure_reasons") or []
+        documentation = audit.get("documentation_failures") or []
+        if (
+            audit.get("needs_non_valuation")
+            or audit.get("documentation_blocking")
+            or substantive
+        ):
+            blocking = True
+            result.outcome = FAIL
+            reasons = substantive or audit.get("failure_reasons") or [
+                "the decision audit did not pass"
+            ]
+            result.reasons.append("the decision audit failed: " + "; ".join(map(str, reasons)))
+        elif documentation:
+            # A verified-valuation decision can stand without repeating its
+            # conditions in the free-form audit dict. The gap is visible as a
+            # qualification, not a model failure.
+            result.outcome = _worse(result.outcome, QUALIFIED)
+            result.reasons.append(
+                "the decision audit has a documentation qualification: "
+                + "; ".join(map(str, documentation))
+            )
+        else:
+            # A bare failure with no classification is still a failed audit.
+            result.outcome = FAIL
+            result.reasons.append("the decision audit did not pass")
+    elif audit and audit.get("documentation_failures"):
+        result.outcome = _worse(result.outcome, QUALIFIED)
+        result.reasons.append(
+            "the decision audit has a documentation qualification: "
+            + "; ".join(map(str, audit["documentation_failures"]))
+        )
 
     for item in unresolved or []:
         severity = _status(item.get("severity"))
         label = str(item.get("challenge_type") or item.get("label") or "a known defect")
         if severity == "BLOCKING":
             result.outcome = FAIL
+            blocking = True
             result.reasons.append(f"the call rests on an unresolved blocking defect: {label}")
         elif severity in {"MATERIAL", "SCENARIO_ONLY"}:
             result.outcome = _worse(result.outcome, QUALIFIED)
@@ -254,6 +288,7 @@ def decision_check(
         label = str(record.get("challenge_type") or "a correction")
         if status == "ACCEPTED" and not record.get("propagated", False):
             result.outcome = FAIL
+            blocking = True
             result.reasons.append(f"an accepted correction never reached the decision: {label}")
         elif status == "ACCEPTED":
             # The call now depends on the correction being right. That is a
@@ -276,9 +311,28 @@ def decision_check(
         and fair_value_low <= price
     ):
         # The published band already contains the low end: a call that needs the
-        # midpoint to stand is qualified even before any shock is applied.
-        result.outcome = _worse(result.outcome, QUALIFIED)
-        result.reasons.append("the low end of the published band is at or below the price")
+        # midpoint to stand is qualified even before any shock is applied. A run
+        # may opt into a stricter margin-of-safety policy; it is global,
+        # configurable and applies to every ticker.
+        policy = None
+        try:
+            from tradingagents.dataflows.config import get_config
+
+            raw_policy = get_config().get("buy_min_band_floor_pct")
+            if raw_policy is not None and str(raw_policy).strip() != "":
+                policy = float(raw_policy)
+        except (TypeError, ValueError):
+            policy = None
+        if policy is not None and fair_value_low < price * (1 + policy / 100.0):
+            result.outcome = FAIL
+            blocking = True
+            result.reasons.append(
+                "the low end of the published band is below the configured "
+                f"minimum margin of safety ({policy:g}% vs the price)"
+            )
+        else:
+            result.outcome = _worse(result.outcome, QUALIFIED)
+            result.reasons.append("the low end of the published band is at or below the price")
 
     tested: list[dict] = []
     for item in sensitivities or []:
@@ -302,6 +356,7 @@ def decision_check(
         label = item.get("sensitivity_id") or item.get("driver") or "a sensitivity"
         if relevance_class == relevance.DECISIVE:
             result.outcome = FAIL
+            decisive = True
             result.reasons.append(
                 f"{label}: plausible variation changes the {normalized or 'rated'} decision"
             )
@@ -322,6 +377,8 @@ def decision_check(
         "relevance_counts": counts,
         "fair_value_mid": base,
         "price": price,
+        "decisive": decisive,
+        "blocking": blocking,
     }
     return result
 

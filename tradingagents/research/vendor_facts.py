@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 
@@ -34,6 +35,7 @@ _ROWS = {
     "revenue": ("Total Revenue",),
     "operating_profit": ("Operating Income",),
     "net_profit": ("Net Income Common Stockholders", "Net Income"),
+    "eps": ("Diluted EPS", "Basic EPS"),
 }
 
 # Applied only to a value that disagrees with the model's own: a 25% gap is a
@@ -54,18 +56,26 @@ class ReportedYear:
     revenue: float | None = None
     operating_profit: float | None = None
     net_profit: float | None = None
+    eps: float | None = None
 
     def get(self, metric: str) -> float | None:
         return getattr(self, metric, None)
 
 
 def _scale(unit: str) -> float:
-    suffix = unit.rsplit("_", 1)[-1].lower()
-    if suffix == "bn":
+    text = str(unit or "").strip().upper().replace(" ", "_")
+    suffix = text.rsplit("_", 1)[-1].lower() if "_" in text else ""
+    if suffix in {"bn", "b", "billion"}:
         return 1e-9
-    if suffix == "m":
+    if suffix in {"m", "mm", "mn", "million"}:
         return 1e-6
-    raise VendorFactsError(f"Unsupported model unit {unit!r}; use e.g. JPY_bn or USD_m")
+    if suffix in {"k", "th", "thousand"}:
+        return 1e-3
+    if not suffix:
+        return 1.0
+    raise VendorFactsError(
+        f"Unsupported model unit {unit!r}; use e.g. JPY_bn, TWD_m, KRW_k or USD"
+    )
 
 
 # Asian markets quote statements in billions (億/억/tn), the rest in millions.
@@ -130,7 +140,12 @@ def parse_annual_statement(text: str, unit: str) -> dict[str, ReportedYear]:
                     continue
                 value = _number(row[index])
                 if value is not None:
-                    setattr(years[end], metric, value * scale)
+                    # EPS is per-share currency, not a statement amount: never
+                    # scale it by the reporting unit.
+                    setattr(
+                        years[end], metric,
+                        value if metric == "eps" else value * scale,
+                    )
     return {
         end: year
         for end, year in years.items()
@@ -221,6 +236,191 @@ def fetch_quarters(ticker: str, unit: str) -> dict[str, ReportedYear]:
     return parse_annual_statement(str(text), unit)
 
 
+_VENDOR_SHARES = re.compile(
+    r"^\s*Shares Outstanding \(m\):\s*([\d,]+(?:\.\d+)?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def fetch_shares_outstanding(ticker: str, as_of: str) -> float | None:
+    """Bloomberg's current shares outstanding, in millions, or None.
+
+    The overview is a present-day reference snapshot. ``get_fundamentals``
+    withholds it for a historical run, so this returns None and the spec keeps
+    the corpus count rather than using a future share count.
+    """
+    try:
+        from tradingagents.dataflows.router import route_to_vendor
+
+        text = str(route_to_vendor("get_fundamentals", ticker, as_of) or "")
+    except Exception:  # noqa: BLE001 - vendor absence is a fallback, not a failure
+        return None
+    match = _VENDOR_SHARES.search(text)
+    if match is None:
+        return None
+    try:
+        value = float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def attach_vendor_shares(
+    spec,
+    shares_m: float | None,
+    as_of: str,
+    *,
+    source: str = "Bloomberg EQY_SH_OUT",
+) -> list[str]:
+    """Override the current/net share basis with the vendor count.
+
+    The vendor overview carries *current shares outstanding*. It is the right
+    count for market capitalisation and the period-end/current basis; it is not
+    a diluted weighted average, so the filing's forecast-EPS basis and the
+    full-conversion sensitivity are left alone. If Bloomberg has no count, the
+    corpus figure stays in place.
+    """
+    if shares_m is None or shares_m <= 0:
+        return []
+    bases = list(getattr(spec, "share_bases", []) or [])
+    current_names = {"period_end_net", "current_net"}
+    changed: list[str] = []
+    previous: list[tuple[str, float]] = []
+    for base in bases:
+        if str(getattr(base, "name", "")) not in current_names:
+            continue
+        try:
+            old = float(getattr(base, "shares_m", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            old = 0.0
+        previous.append((str(base.name), old))
+        base.shares_m = float(shares_m)
+        cite = list(getattr(base, "cite", []) or [])
+        if source not in cite:
+            cite.append(source)
+        base.cite = cite
+        note = str(getattr(base, "note", "") or "")
+        tag = f"current shares from {source} as of {as_of}"
+        if tag not in note:
+            base.note = (note + "; " if note else "") + tag
+        changed.append(f"{base.name} shares")
+
+    structure = getattr(spec, "capital_structure", None)
+    issued_adjusted = False
+    issued_unreconciled = False
+    events_cleared = False
+    old_issued = None
+    treasury = None
+    if structure is not None:
+        old = getattr(structure, "current_net_shares", None)
+        if old is not None:
+            previous.append(("capital_structure.current_net_shares", float(old)))
+        treasury = getattr(structure, "treasury_shares", None)
+        old_issued = getattr(structure, "issued_shares", None)
+        # A current shares-outstanding count is net of treasury. The ledger's
+        # invariant is issued - treasury = current net, so moving current net
+        # alone would leave the model failing its own tie-out. When treasury is
+        # stated, move issued by the same amount; when it is not, leave issued
+        # alone and say the tie-out could not be reconciled.
+        if treasury is not None:
+            new_issued = float(shares_m) + float(treasury)
+            if old_issued is None:
+                structure.issued_shares = new_issued
+                issued_adjusted = True
+            elif abs(float(old_issued) - new_issued) > 1e-9:
+                previous.append(("capital_structure.issued_shares", float(old_issued)))
+                structure.issued_shares = new_issued
+                issued_adjusted = True
+            if issued_adjusted:
+                changed.append("capital_structure.issued_shares")
+        elif old_issued is not None:
+            issued_unreconciled = True
+        # The vendor count is current: any post-period issuance or buyback is
+        # already reflected in it. Keeping the event rows and also replacing the
+        # base with the vendor count would add them twice.
+        events_cleared = bool(
+            getattr(structure, "post_period_issuances", None)
+            or getattr(structure, "buybacks", None)
+        )
+        if events_cleared:
+            structure.post_period_issuances = []
+            structure.buybacks = []
+            changed.append("capital_structure.events")
+        structure.current_net_shares = float(shares_m)
+        refs = list(getattr(structure, "source_refs", []) or [])
+        ref = f"{source} as of {as_of}"
+        if ref not in refs:
+            refs.append(ref)
+        structure.source_refs = refs
+        if "capital_structure" not in changed:
+            changed.append("capital_structure.current_net_shares")
+
+    if not changed:
+        return []
+    material = events_cleared or not previous or any(
+        abs(old - shares_m) > max(0.05, shares_m * 0.0005) for _, old in previous
+    )
+    if material:
+        old_text = ", ".join(f"{name} {old:,.2f}m" for name, old in previous)
+        ledger = ""
+        if issued_adjusted:
+            old_issue_text = (
+                f"from {float(old_issued):,.2f}m to " if old_issued is not None else "to "
+            )
+            ledger = (
+                f" The capital-structure issued count was adjusted {old_issue_text}"
+                f"{float(structure.issued_shares):,.2f}m (treasury "
+                f"{float(treasury):,.2f}m) so the ledger ties."
+            )
+        elif issued_unreconciled:
+            ledger = (
+                " Treasury shares are not stated, so the issued/current tie-out "
+                "could not be reconciled; the vendor current count drives the "
+                "market-cap basis."
+            )
+        if events_cleared:
+            ledger += (
+                " The vendor current count already includes post-period issuance/"
+                "buyback events; those event rows were cleared to avoid double "
+                "counting."
+            )
+        spec.warnings.append(
+            f"Current/net shares set to {shares_m:,.2f}m from {source} as of "
+            f"{as_of} (prior: {old_text or 'not stated'}); the forecast EPS "
+            "weighted-average and full-conversion bases are unchanged."
+            + ledger
+        )
+    return changed
+
+
+def attach_reported_eps(spec, years: dict[str, ReportedYear], as_of: str) -> list[str]:
+    """Attach a reported diluted EPS to actual periods that do not state one.
+
+    This fills only the per-share disclosure; it never changes revenue, profit
+    or a forecast. A vendor statement is fallback evidence: a filing/vendor EPS
+    already on the spec is left alone.
+    """
+    if not years or not as_of:
+        return []
+    changed: list[str] = []
+    for period in spec.periods:
+        if period.kind != "annual" or period.basis != "actual":
+            continue
+        reported = years.get(period.end)
+        if reported is None or reported.eps is None or not is_public(period.end, as_of):
+            continue
+        financials = spec.actuals.get(period.label)
+        if financials is None or financials.eps is not None:
+            continue
+        financials.eps = float(reported.eps)
+        spec.warnings.append(
+            f"{period.label} reported diluted EPS {float(reported.eps):,.2f} attached "
+            "from the annual statement; the model's computed EPS remains the forecast basis."
+        )
+        changed.append(f"{period.label} reported EPS")
+    return changed
+
+
 def merge_reported_actuals(spec, years: dict[str, ReportedYear], as_of: str) -> list[str]:
     """Fill the model's actual years with reported figures; return what changed.
 
@@ -264,4 +464,13 @@ def merge_reported_actuals(spec, years: dict[str, ReportedYear], as_of: str) -> 
                 f"statement ({before} -> {value:,.1f}); the corpus does not state this figure."
             )
             changed.append(f"{period.label} {metric}")
+        reported_eps = reported.get("eps")
+        if reported_eps is not None and financials.eps is None:
+            financials.eps = float(reported_eps)
+            spec.warnings.append(
+                f"{period.label} reported diluted EPS {float(reported_eps):,.2f} taken "
+                "from the annual statement; the model's computed EPS is kept for the "
+                "forecast and per-share outputs."
+            )
+            changed.append(f"{period.label} reported EPS")
     return changed

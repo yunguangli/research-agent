@@ -16,6 +16,8 @@ from tradingagents.dataflows.bars import parse_bars_csv, prepare_bars
 from tradingagents.dataflows.indicators import render_window, value_on_date
 
 from .backend import get_backend
+from .blpapi_backend import price_series
+from .symbols import to_bloomberg
 
 
 def get_stock_data(symbol: str, start_date: str, end_date: str) -> str:
@@ -32,6 +34,18 @@ def bars_frame(symbol: str, as_of_date: str, fill_gaps: bool = True) -> pd.DataF
     start = (pd.to_datetime(as_of_date) - pd.DateOffset(years=5)).strftime("%Y-%m-%d")
     text = get_stock_data(symbol, start, as_of_date)
     return prepare_bars(parse_bars_csv(text), symbol, as_of_date, fill_gaps)
+
+
+def index_frame(symbol: str, as_of_date: str, fill_gaps: bool = False) -> pd.DataFrame:
+    """Daily closes for a benchmark index, from Bloomberg's PX_LAST only.
+
+    Indices carry no volume, so the OHLCV loader cannot serve them. The same
+    date, gap and staleness rules apply; only the requested field differs.
+    """
+    start = (pd.to_datetime(as_of_date) - pd.DateOffset(years=5)).strftime("%Y-%m-%d")
+    key = to_bloomberg(symbol)
+    frame = price_series(key, start, as_of_date)
+    return prepare_bars(frame, symbol, as_of_date, fill_gaps=fill_gaps)
 
 
 def get_stock_indicators(

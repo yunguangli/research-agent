@@ -399,15 +399,15 @@ def test_a_bridge_from_a_period_to_itself_is_rejected():
         run(model_spec)
 
 
-def test_a_stated_eps_that_contradicts_net_profit_fails():
-    """0.6 is net profit 6.0 over 10m shares; a stated 0.9 is one input wrong."""
+def test_a_reported_actual_eps_that_contradicts_net_profit_is_a_warning():
+    """0.6 is net profit 6.0 over 10m shares; a reported 0.9 is retained as fact."""
     model_spec = spec(
         actuals={"FY24": Financials(
             revenue=100.0, operating_profit=10.0, net_profit=6.0, eps=0.9
         )}
     )
-    with pytest.raises(ModelError, match="states EPS"):
-        run(model_spec)
+    model = run(model_spec)
+    assert any("[REPORTED EPS]" in warning for warning in model.warnings)
 
 
 def test_a_stated_eps_within_the_declared_tolerance_is_accepted():
@@ -503,3 +503,13 @@ def test_a_per_share_figure_must_multiply_back_to_its_total():
     assert reconciles_per_share(10.05, 10.0, 100.0, "USD_m") is True
     assert reconciles_per_share(10.2, 10.0, 100.0, "USD_m") is False
     assert reconciles_per_share(None, 10.0, 100.0, "USD_m") is False
+
+def test_the_valuation_has_one_base_multiple():
+    from tradingagents.research import valuation
+
+    model = run(spec())
+    value = valuation.value(model)
+    assert value.multiple_base == pytest.approx(
+        (value.multiple_low + value.multiple_high) / 2
+    )
+    assert value.fair_value_mid == pytest.approx(value.eps * value.multiple_base)

@@ -1,0 +1,7 @@
+| Case | Weight (agent confidence) | Revenue | Operating profit | EPS | Multiple | Target | Notes |
+|---|---|---|---|---|---|---|---|
+| base (fair-value mid) | 56% | 31.0 | 17.4 | 342.9 | 38.0x | 13,031 TWD | — |
+| aggressive | 25% | 31.6 | 17.9 | 353.2 | 38.0x | 13,420 TWD | tax basis is implied from the base year: net income, EPS and fair value are INDICATIVE; minority interest is held at its base level, not re-estimated; multiple raised to the base 38.0x: a bull case cannot argue a lower multiple; multiple limited to 38.0x (proposed 36.0x, base 38.0x ±20%) |
+| bearish | 19% | 30.4 | 16.8 | 332.7 | 30.4x | 10,114 TWD | tax basis is implied from the base year: net income, EPS and fair value are INDICATIVE; minority interest is held at its base level, not re-estimated; multiple limited to 30.4x (proposed 28.8x, base 38.0x ±20%) |
+
+Base here is the model's fair-value midpoint (midpoint EPS x the multiple that reproduces it); each case is that row moved by its capped deltas. The research package's Base *scenario* target is a separate model line, so the two can differ; compare cases against this row, and scenarios against that one. Weights are agent confidence, not calibrated probabilities: no expected value is computed from them.

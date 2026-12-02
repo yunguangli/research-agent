@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from . import contracts
+
 USER_EXPLICIT = "USER_EXPLICIT"
 VERIFIED_CLOSE = "VERIFIED_CLOSE"
 REPORT_PRICE = "REPORT_PRICE"
@@ -56,6 +58,16 @@ class PriceResolution:
     ticker: str = ""
     currency: str = ""
     note: str = ""
+    # The session behind the value: a close is not the same evidence as an
+    # intraday print or a single locked trade.
+    session: str = ""
+    session_status: str = ""
+    session_reasons: tuple[str, ...] = ()
+    # While the exchange is open the valuation uses the last completed close;
+    # the intraday print is carried separately as timing evidence.
+    intraday_value: float | None = None
+    intraday_as_of: str = ""
+    intraday_ref: str = ""
 
     @property
     def rank(self) -> int:
@@ -79,6 +91,12 @@ class PriceResolution:
             "ticker": self.ticker,
             "currency": self.currency,
             "note": self.note,
+            "session": self.session,
+            "session_status": self.session_status,
+            "session_reasons": list(self.session_reasons),
+            "intraday_value": self.intraday_value,
+            "intraday_as_of": self.intraday_as_of,
+            "intraday_ref": self.intraday_ref,
         }
 
     @classmethod
@@ -96,6 +114,17 @@ class PriceResolution:
             ticker=str(data.get("ticker") or ""),
             currency=str(data.get("currency") or ""),
             note=str(data.get("note") or ""),
+            session=str(data.get("session") or ""),
+            session_status=str(data.get("session_status") or ""),
+            session_reasons=tuple(
+                str(reason) for reason in (data.get("session_reasons") or [])
+            ),
+            intraday_value=(
+                float(data["intraday_value"])
+                if data.get("intraday_value") is not None else None
+            ),
+            intraday_as_of=str(data.get("intraday_as_of") or ""),
+            intraday_ref=str(data.get("intraday_ref") or ""),
         )
 
     @classmethod
@@ -113,6 +142,17 @@ class PriceResolution:
             ticker=str(state.get("company_of_interest") or ""),
             currency=str(state.get("currency") or ""),
             note=str(state.get("price_note") or ""),
+            session=str(state.get("price_session") or ""),
+            session_status=str(state.get("price_session_status") or ""),
+            session_reasons=tuple(
+                str(reason) for reason in (state.get("price_session_reasons") or [])
+            ),
+            intraday_value=(
+                float(state["intraday_price"])
+                if state.get("intraday_price") is not None else None
+            ),
+            intraday_as_of=str(state.get("intraday_as_of") or ""),
+            intraday_ref=str(state.get("intraday_ref") or ""),
         )
 
     @classmethod
@@ -132,6 +172,8 @@ class PriceResolution:
             ref=str(getattr(valuation, "price_ref", "") or ""),
             ticker=str(getattr(spec, "ticker", "") or ""),
             currency=str(getattr(spec, "currency", "") or ""),
+            session=str(getattr(valuation, "price_session", "") or ""),
+            session_status=str(getattr(valuation, "price_session_status", "") or ""),
         )
 
     def with_context(self, *, ticker: str = "", currency: str = "") -> PriceResolution:
@@ -140,6 +182,206 @@ class PriceResolution:
             ticker=ticker or self.ticker,
             currency=currency or self.currency,
         )
+
+    def with_intraday(
+        self, value: float | None, as_of: str = "", ref: str = "",
+    ) -> PriceResolution:
+        if value is None:
+            return self
+        return replace(
+            self, intraday_value=float(value), intraday_as_of=str(as_of or ""),
+            intraday_ref=str(ref or ""),
+        )
+
+    def with_session(
+        self, validation: PriceValidation, *, session: str = "",
+    ) -> PriceResolution:
+        """Attach the session verdict; a failed close loses its close authority."""
+        source = self.source
+        if not validation.verified and source == VERIFIED_CLOSE:
+            source = REPORT_PRICE
+        note = self.note
+        rendered = validation.render()
+        if rendered and rendered not in note:
+            note = (note + " " + rendered).strip()
+        return replace(
+            self,
+            source=source,
+            note=note,
+            session=session or self.session,
+            session_status=validation.status,
+            session_reasons=tuple(validation.reasons),
+        )
+
+
+@dataclass(frozen=True)
+class PriceValidation:
+    """Whether a market session can support a verified close."""
+
+    status: str = contracts.INCOMPLETE
+    reasons: tuple[str, ...] = ()
+    zero_volume: bool = False
+    single_print: bool = False
+    near_limit: bool = False
+    second_source_agrees: bool | None = None
+    session_closed: bool | None = None
+
+    @property
+    def verified(self) -> bool:
+        return bool(
+            self.status == contracts.COMPLETE_OFFICIAL_CLOSE
+            and not self.zero_volume
+            and not self.single_print
+            and not self.near_limit
+            and self.second_source_agrees is not False
+            and self.session_closed is not False
+        )
+
+    @property
+    def technical_reliable(self) -> bool:
+        return self.verified
+
+    def render(self) -> str:
+        parts = [self.status or contracts.INCOMPLETE]
+        if self.reasons:
+            parts.append("; ".join(self.reasons))
+        text = "session " + ": ".join(parts)
+        return text if self.verified else text + " (unreliable)"
+
+
+def _row_value(row, *names: str):
+    for name in names:
+        if isinstance(row, dict):
+            if name in row:
+                return row[name]
+            lower = {str(key).lower(): value for key, value in row.items()}
+            if name.lower() in lower:
+                return lower[name.lower()]
+        else:
+            value = getattr(row, name, None)
+            if value is not None:
+                return value
+    return None
+
+
+def validate_session(
+    bars,
+    *,
+    second_source_close: float | None = None,
+    daily_limit_pct: float | None = None,
+    tolerance: float = TOLERANCE,
+    session_closed: bool | None = None,
+    market: str = "",
+) -> PriceValidation:
+    """Validate the last bar as a usable close.
+
+    The checks are deliberately conservative and exchange-agnostic: a zero
+    volume, a single locked print, a second source that disagrees, or a session
+    that has not closed is not a verified close. A daily limit is only applied
+    when the caller supplies one, or when the named market has a configured
+    limit; an unknown market never invents one.
+    """
+    near_limit_fraction = 0.9
+    if daily_limit_pct is None and market:
+        # The packaged market rules are the only source of a daily limit: an
+        # unlisted market resolves to the neutral default (no limit), so the
+        # validator never invents a cap from the ticker's exchange suffix.
+        try:
+            from tradingagents import config as _config
+
+            rules = _config.market_rules(market)
+            configured = rules.get("daily_limit_pct")
+            if configured not in (None, ""):
+                daily_limit_pct = float(configured)
+            fraction = rules.get("limit_move_near_fraction")
+            if fraction not in (None, ""):
+                near_limit_fraction = float(fraction)
+        except (ImportError, TypeError, ValueError):
+            daily_limit_pct = None
+    rows = list(bars or [])
+    reasons: list[str] = []
+    if not rows:
+        # A vendor may return only a close. That is acceptable only when the
+        # caller has established that the session is complete; otherwise it is
+        # an unverified print.
+        if session_closed is True:
+            return PriceValidation(
+                status=contracts.COMPLETE_OFFICIAL_CLOSE,
+                reasons=("no session bars; the completed close is accepted",),
+                session_closed=True,
+            )
+        return PriceValidation(
+            status=contracts.INCOMPLETE, reasons=("no price bars",),
+            session_closed=session_closed,
+        )
+    last = rows[-1]
+    try:
+        close = float(_row_value(last, "Close", "close") or 0)
+    except (TypeError, ValueError):
+        close = 0.0
+    try:
+        volume = float(_row_value(last, "Volume", "volume") or 0)
+    except (TypeError, ValueError):
+        volume = 0.0
+    zero_volume = volume <= 0
+    if zero_volume:
+        reasons.append("zero volume")
+    single_print = len(rows) < 2
+    if not single_print:
+        high = _row_value(last, "High", "high")
+        low = _row_value(last, "Low", "low")
+        try:
+            single_print = bool(
+                high is not None and low is not None
+                and abs(float(high) - float(low)) <= 1e-9
+                and abs(float(high) - close) <= 1e-9
+            )
+        except (TypeError, ValueError):
+            single_print = False
+    if single_print:
+        reasons.append("single print")
+
+    second_source_agrees: bool | None = None
+    if second_source_close is not None and close:
+        try:
+            second = float(second_source_close)
+        except (TypeError, ValueError):
+            second = 0.0
+        if second:
+            second_source_agrees = abs(close - second) / max(abs(close), abs(second)) <= tolerance
+            if not second_source_agrees:
+                reasons.append("a second source disagrees")
+
+    near_limit = False
+    if daily_limit_pct and daily_limit_pct > 0 and len(rows) >= 2:
+        try:
+            previous = float(_row_value(rows[-2], "Close", "close") or 0)
+        except (TypeError, ValueError):
+            previous = 0.0
+        if previous:
+            move_pct = abs(close / previous - 1.0) * 100.0
+            near_limit = move_pct >= float(daily_limit_pct) * near_limit_fraction
+            if near_limit:
+                reasons.append("near the daily price limit")
+
+    if session_closed is False:
+        reasons.append("the exchange session has not closed")
+
+    if zero_volume or single_print or second_source_agrees is False:
+        status = contracts.SINGLE_PRINT if single_print and not zero_volume else contracts.INCOMPLETE
+    elif near_limit or session_closed is False:
+        status = contracts.PROVISIONAL
+    else:
+        status = contracts.COMPLETE_OFFICIAL_CLOSE
+    return PriceValidation(
+        status=status,
+        reasons=tuple(reasons),
+        zero_volume=zero_volume,
+        single_print=single_print,
+        near_limit=near_limit,
+        second_source_agrees=second_source_agrees,
+        session_closed=session_closed,
+    )
 
 
 def rank_of(source: str) -> int:
@@ -227,6 +469,12 @@ def describe(resolution: PriceResolution) -> str:
         parts.append(resolution.source)
     if resolution.as_of:
         parts.append(f"as of {resolution.as_of}")
+    if resolution.session:
+        parts.append(resolution.session)
+    if resolution.session_status:
+        parts.append(resolution.session_status)
+    if resolution.session_reasons:
+        parts.append("; ".join(resolution.session_reasons))
     if resolution.ref:
         parts.append(resolution.ref)
     return " (".join([parts[0], ", ".join(parts[1:])]) + (")" if len(parts) > 1 else "")

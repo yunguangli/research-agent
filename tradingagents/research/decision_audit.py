@@ -140,12 +140,23 @@ def assess(
                 and float(observed_bp) >= thresholds["margin_compression_bp"])
         )
 
+    documentation: list[str] = []
     if not str(data.get("horizon") or "").strip():
-        failures.append("the horizon is not stated")
+        documentation.append("the horizon is not stated")
     if not (data.get("confirmation_conditions") or []):
-        failures.append("no confirmation condition is stated")
+        documentation.append("no confirmation condition is stated")
     if not (data.get("invalidation_conditions") or []):
-        failures.append("no invalidation condition is stated")
+        documentation.append("no invalidation condition is stated")
+    # Conditions are mandatory only when the call has to stand without a verified
+    # valuation. A verified-valuation decision already carries a controlling
+    # value; a missing condition there is a documentation qualification, not a
+    # reason to withhold the rating.
+    needs_non_valuation = not valuation_verified and action in {"SELL", "REDUCE"}
+    documentation_blocking = bool(documentation) and (
+        needs_non_valuation or not valuation_verified
+    )
+    if documentation_blocking:
+        failures.extend(documentation)
 
     # A mixed basis whose only defect is the technical leg is still a
     # fundamental decision: drop the overlay to advisory instead of failing the
@@ -172,7 +183,6 @@ def assess(
 
     has_risk_category = bool(categories & RISK_CATEGORIES) or severe
 
-    needs_non_valuation = not valuation_verified and action in {"SELL", "REDUCE"}
     if needs_non_valuation:
         if not items:
             failures.append("no verified evidence supports the action")
@@ -187,6 +197,7 @@ def assess(
                 "fewer than two independent primary disclosures support the action"
             )
 
+    substantive = [reason for reason in failures if reason not in documentation]
     passed = not failures
     normalized = action
     status = "FINAL" if valuation_verified else "PROVISIONAL"
@@ -198,6 +209,9 @@ def assess(
     return {
         "validation_passed": passed,
         "failure_reasons": failures,
+        "substantive_failures": substantive,
+        "documentation_failures": documentation,
+        "documentation_blocking": documentation_blocking,
         "decision_basis": basis,
         "technical_overlay": technical_overlay,
         "mixed_fallback": mixed_fallback,

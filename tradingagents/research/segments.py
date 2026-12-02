@@ -147,11 +147,22 @@ def status(spec, threshold: float = DEFAULT_PROFIT_SHARE_THRESHOLD) -> SegmentSt
 
 
 def neutralise_bottom_up(text: str) -> str:
-    """A consolidated forecast may not call itself bottom-up or segment-reconciled."""
-    text = re.sub(r"\bbottom[- ]up\b", "consolidated", text or "", flags=re.IGNORECASE)
-    return re.sub(
+    """A consolidated forecast may not call itself bottom-up or segment-reconciled.
+
+    The canonical limitation says "not segment-reconciled"; that sentence is
+    already the correct disclosure and must survive this rewrite unchanged.
+    """
+    text = str(text or "")
+    placeholder = "\x00SEGMENT_LIMITATION\x00"
+    # Protect the canonical denial before rewriting the affirmative claims.
+    text = re.sub(
+        r"\bnot\s+segment[-\s]reconcil\w*\b", placeholder, text, flags=re.IGNORECASE
+    )
+    text = re.sub(r"\bbottom[- ]up\b", "consolidated", text, flags=re.IGNORECASE)
+    text = re.sub(
         r"\bsegment[-\s]reconcil\w*\b", "consolidated", text, flags=re.IGNORECASE
     )
+    return text.replace(placeholder, "not segment-reconciled")
 
 
 def table(spec, limit: int = 4) -> str:

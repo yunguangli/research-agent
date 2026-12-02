@@ -25,6 +25,13 @@ from tradingagents.dataflows.vendors.yahoo import market as yahoo_market
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.graph import trading_graph
 
+
+@pytest.fixture(autouse=True)
+def _placeholder_reports_are_complete(monkeypatch):
+    from tradingagents.agents.analysts import fundamentals_review
+
+    monkeypatch.setattr(fundamentals_review, "missing_sections", lambda report: [])
+
 TRADE_DATE = "2026-01-09"
 
 # Enough for every free-text reader: the PM's labelled rating and the trader's

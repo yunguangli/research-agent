@@ -1,0 +1,15 @@
+{
+  "default": {
+    "daily_limit_pct": null,
+    "limit_move_near_fraction": 0.9,
+    "session_calendar": "exchange",
+    "second_source_required": true,
+    "session_status_labels": [
+      "COMPLETE_OFFICIAL_CLOSE",
+      "INCOMPLETE",
+      "PROVISIONAL",
+      "SINGLE_PRINT"
+    ]
+  },
+  "markets": {}
+}

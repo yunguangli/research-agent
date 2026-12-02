@@ -12,6 +12,7 @@ from __future__ import annotations
 import html
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 from .manifest import CorpusError
@@ -130,7 +131,27 @@ def _extract_docx(path: Path) -> ExtractedText:
 
 
 def extract(path: str | Path) -> ExtractedText:
-    """Extract text from one corpus file, keeping page anchors for citations."""
+    """Extract text from one corpus file, keeping page anchors for citations.
+
+    Results are cached for the life of the process, keyed by path, mtime and
+    size. The builder and the analyst read the same corpus; without this cache
+    every tool call re-parsed the same PDFs and transcripts.
+    """
+    path = Path(path)
+    try:
+        stat = path.stat()
+        key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return _extract_uncached(path)
+    return _extract_cached(*key)
+
+
+@lru_cache(maxsize=128)
+def _extract_cached(path_str: str, mtime_ns: int, size: int) -> ExtractedText:
+    return _extract_uncached(Path(path_str))
+
+
+def _extract_uncached(path: str | Path) -> ExtractedText:
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix == ".pdf":

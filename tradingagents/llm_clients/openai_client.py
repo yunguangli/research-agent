@@ -403,8 +403,23 @@ class OpenAIClient(BaseLLMClient):
                 continue
             llm_kwargs[key] = self.kwargs[key]
 
+        self._apply_openrouter_reasoning_effort(llm_kwargs)
+
         # The subclass (provider quirks) comes from the registry spec.
         return chat_cls(**llm_kwargs)
+
+    def _apply_openrouter_reasoning_effort(self, llm_kwargs: dict) -> None:
+        """Send the effort as OpenRouter's ``reasoning`` object.
+
+        OpenRouter accepts ``reasoning: {"effort": ...}`` for every model and
+        normalises it per provider, so the value is not gated on a per-model
+        effort list here.
+        """
+        effort = self.kwargs.get("reasoning_effort")
+        if not effort or self.provider != "openrouter":
+            return
+        extra_body = llm_kwargs.setdefault("extra_body", {})
+        extra_body.setdefault("reasoning", {})["effort"] = effort
 
     def validate_model(self) -> bool:
         """Validate model for the provider."""

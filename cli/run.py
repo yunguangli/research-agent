@@ -25,6 +25,7 @@ from cli.display import (
 )
 from cli.selections import depth_from_env, get_user_selections, unattended_gaps
 from cli.stats_handler import StatsCallbackHandler
+from tradingagents.agents.analysts.fundamentals_review import FundamentalsReviewError
 from tradingagents.agents.rating import is_review, run_rating
 from tradingagents.dataflows.symbols import safe_ticker_component
 from tradingagents.default_config import DEFAULT_CONFIG
@@ -93,11 +94,28 @@ def _build_run_config(selections: dict, checkpoint: bool | None) -> dict:
             )
     config["quick_think_llm"] = selections["quick_think_llm"]
     config["deep_think_llm"] = selections["deep_think_llm"]
+    config["fundamentals_review_enabled"] = bool(
+        selections.get(
+            "fundamentals_review_enabled", config.get("fundamentals_review_enabled", False)
+        )
+    )
+    for key in (
+        "fundamentals_review_provider",
+        "fundamentals_review_llm",
+        "fundamentals_review_backend_url",
+    ):
+        if selections.get(key) is not None:
+            config[key] = selections[key]
     config["backend_url"] = selections["backend_url"]
     config["llm_provider"] = selections["llm_provider"].lower()
     # Provider-specific thinking configuration. Only the main provider's is
     # asked; a tier on another provider keeps its configured value (#1440).
-    for key in ("google_thinking_level", "openai_reasoning_effort", "anthropic_effort"):
+    for key in (
+        "google_thinking_level",
+        "openai_reasoning_effort",
+        "reasoning_effort",
+        "anthropic_effort",
+    ):
         if selections.get(key) is not None:
             config[key] = selections[key]
     config["output_language"] = selections.get("output_language", "English")
@@ -221,6 +239,15 @@ def run_analysis(checkpoint: bool | None = None, portfolio=None, flags=None, log
         @wraps(func)
         def wrapper(section_name, content):
             func(section_name, content)
+            # The Fundamentals section is a live preview until the reviewer and
+            # the analyst's revision finish. Do not write its file while the
+            # stream is still emitting the draft; the final-state loop below
+            # writes the reviewed text.
+            if (
+                section_name == "fundamentals_report"
+                and not getattr(obj, "_writing_final_sections", False)
+            ):
+                return
             if section_name in obj.report_sections and obj.report_sections[section_name] is not None:
                 content = obj.report_sections[section_name]
                 if content:
@@ -410,6 +437,14 @@ def run_analysis(checkpoint: bool | None = None, portfolio=None, flags=None, log
                 update_display(layout, stats_handler=stats_handler, start_time=start_time)
 
                 trace.append(chunk)
+                if isinstance(chunk, dict):
+                    final_fundamentals = chunk.get("fundamentals_report")
+                    if final_fundamentals and chunk.get("fundamentals_review_status"):
+                        from tradingagents.research.audit import strip_marks
+
+                        (report_dir / "fundamentals_report.md").write_text(
+                            strip_marks(str(final_fundamentals)), encoding="utf-8"
+                        )
 
             # Streamed chunks are per-node deltas, not full state. Merge them
             # so every report field populated across the run is present.
@@ -425,6 +460,10 @@ def run_analysis(checkpoint: bool | None = None, portfolio=None, flags=None, log
             graph.clear_checkpoint_on_success(
                 selections["ticker"], selections["analysis_date"], selections["asset_type"], portfolio
             )
+        except FundamentalsReviewError as exc:
+            message_buffer.add_message("System", str(exc))
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from None
         finally:
             # Always restore the plain uncheckpointed graph, even on failure.
             graph.end_checkpoint()
@@ -437,6 +476,7 @@ def run_analysis(checkpoint: bool | None = None, portfolio=None, flags=None, log
         )
         message_buffer.add_message("System", analyst_wall_time_tracker.format_summary())
 
+        message_buffer._writing_final_sections = True
         for section in message_buffer.report_sections:
             if section in final_state:
                 message_buffer.update_report_section(section, final_state[section])

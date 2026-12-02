@@ -17,7 +17,7 @@ FUNDAMENTALS = """# Fundamental Analysis: TEST
 Rating: Neutral. The shares are full at 39x with a negative free-cash-flow floor.
 [fundamental][valuation] IFRS-equivalent JP GAAP accounting is used.
 
-## 2. Latest results
+## 2. Actual results
 H1 revenue rose 34% to 262.5 and operating profit rose 85% to 60.1.
 
 ### Segment detail
@@ -190,6 +190,7 @@ def test_no_truncation_message_is_published(tmp_path):
     main, _appendix = _write(tmp_path)
 
     assert "truncated at" not in main.lower()
+    assert "Section shortened for length" not in main
 
 
 def test_the_technical_summary_carries_every_required_item(tmp_path):
@@ -223,26 +224,28 @@ def test_required_pm_fields_are_present(tmp_path):
         assert field in section, field
 
 
-def test_section_limits_include_the_appendix_notice(tmp_path):
+def test_section_budgets_keep_components_whole(tmp_path):
     main, _appendix = _write(tmp_path)
     sections = _sections(main)
 
-    assert len(sections["Fundamental Summary"].split()) <= 1800
-    assert len(sections["Debate Summary"].split()) <= 500
-    assert len(sections["Portfolio Manager Decision"].split()) <= 400
+    assert sections["Fundamental Summary"].strip()
+    assert sections["Debate Summary"].strip()
+    assert sections["Portfolio Manager Decision"].strip()
+    assert "Section shortened for length" not in main
 
 
-def test_the_whole_report_including_header_stays_under_five_thousand_words(tmp_path):
+def test_the_whole_report_keeps_the_complete_selected_content(tmp_path):
     main, _appendix = _write(
         tmp_path,
         fundamentals_report=FUNDAMENTALS + ("Filler analysis. " * 3000),
         research_package_artifact=PACKAGE + ("Filler model. " * 3000),
     )
 
-    assert len(main.split()) <= 5000
+    assert "Section shortened for length" not in main
+    assert len(main.split()) > 5000
 
 
-def test_a_dropped_component_leaves_an_appendix_pointer(tmp_path):
+def test_a_long_component_is_kept_whole_when_it_fits_the_complete_budget(tmp_path):
     main, appendix = _write(
         tmp_path,
         fundamentals_report=FUNDAMENTALS.replace(
@@ -252,7 +255,8 @@ def test_a_dropped_component_leaves_an_appendix_pointer(tmp_path):
         ),
     )
 
-    assert "Further detail is in `appendix.md`" in main
+    assert "Section shortened for length" not in main
+    assert "filler" in main
     assert "filler" in appendix
 
 
@@ -268,7 +272,7 @@ def test_broken_tags_and_vendor_jargon_are_repaired(tmp_path):
     main, _appendix = _write(tmp_path)
 
     assert "][fundamental" not in main
-    assert "] [" in main
+    assert "[fundamental]" not in main
     assert "Japanese GAAP" in main
     assert "IFRS-equivalent" not in main
 
@@ -357,3 +361,20 @@ def test_a_run_without_a_decision_still_publishes(tmp_path):
 
     assert "No decision was produced in this run." in main
     assert "## Portfolio Manager Decision" in main
+
+
+def test_an_empty_full_report_heading_is_omitted(tmp_path):
+    main, _appendix = _write(tmp_path)
+    assert "## Fundamentals Analyst - Full Report" not in main
+
+def test_the_fundamentals_review_is_diagnostic_only(tmp_path):
+    main, appendix = _write(
+        tmp_path,
+        fundamentals_review_status="REVISED",
+        fundamentals_review_model="openai/gpt-review",
+        fundamentals_review="**Status:** REVISED\n\n## Reviewer findings\nOne factual correction.",
+    )
+    assert "Fundamentals review: REVISED (openai/gpt-review)" in main
+    assert "## Reviewer findings" not in main
+    assert "## Reviewer findings" not in appendix
+    assert not (tmp_path / "1_analysts" / "fundamentals_review.md").exists()

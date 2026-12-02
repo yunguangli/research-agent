@@ -194,4 +194,27 @@ def basis_warnings(spec: ModelSpec) -> list[str]:
             f"({gap:.1%} apart): the P/E printed beside them cannot be reproduced from "
             "one count. Name the basis each figure uses."
         )
+    # One controlling basis must be available for every forecast year, or a
+    # P/E on another year is a sensitivity, not a comparable multiple.
+    basis = forecast_eps_basis(spec)
+    missing: list[str] = []
+    for period in spec.periods:
+        if period.basis != "forecast" or period.kind != "annual":
+            continue
+        if spec.capital_structure is not None and basis == forecast_eps_basis(spec):
+            from . import capital
+
+            value, _reason = capital.forecast_shares(
+                spec.capital_structure, period.label, period.end, period.start
+            )
+            if value is None:
+                missing.append(period.label)
+        elif basis not in {base.name for base in spec.share_bases}:
+            missing.append(period.label)
+    if missing:
+        warnings.append(
+            f"The controlling EPS basis {basis!r} is not available for "
+            f"{', '.join(missing)}; a P/E on another basis is a labelled sensitivity, "
+            "not a comparable multiple."
+        )
     return warnings

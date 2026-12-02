@@ -30,6 +30,9 @@ _PREFS_PATH = Path(os.path.expanduser("~")) / ".tradingagents" / "cli_prefs.json
 REMEMBERED = (
     "output_language", "analysts", "research_depth", "llm_provider",
     "quick_think_llm", "deep_think_llm", "backend_url", "decision_horizon",
+    "fundamentals_review_enabled",
+    "fundamentals_review_provider", "fundamentals_review_llm",
+    "fundamentals_review_backend_url",
 )
 
 
@@ -68,6 +71,8 @@ def sanitize(prefs: dict, asset_type) -> dict:
         kept["decision_horizon"] = prefs["decision_horizon"].strip()
     if prefs.get("research_depth") in (1, 2, 3, 5):
         kept["research_depth"] = prefs["research_depth"]
+    if isinstance(prefs.get("fundamentals_review_enabled"), bool):
+        kept["fundamentals_review_enabled"] = prefs["fundamentals_review_enabled"]
 
     known = {a.value for a in AnalystType}
     analysts = [a for a in prefs.get("analysts") or [] if a in known]
@@ -92,4 +97,13 @@ def sanitize(prefs: dict, asset_type) -> dict:
             listed_live = base in LISTED_LIVE and isinstance(prefs.get(field), str)
             if prefs.get(field) in offered or listed_live:
                 kept[field] = prefs[field]
+
+    review_provider = prefs.get("fundamentals_review_provider")
+    review_base = (review_provider or "").split("-cn")[0]
+    if review_base and review_base in {key for _, key, _ in _llm_provider_table()}:
+        kept["fundamentals_review_provider"] = review_provider
+        if isinstance(prefs.get("fundamentals_review_llm"), str):
+            kept["fundamentals_review_llm"] = prefs["fundamentals_review_llm"]
+        if isinstance(prefs.get("fundamentals_review_backend_url"), str) and prefs["fundamentals_review_backend_url"]:
+            kept["fundamentals_review_backend_url"] = prefs["fundamentals_review_backend_url"]
     return kept

@@ -70,6 +70,7 @@ class Propagator:
             ),
             "market_report": "",
             "fundamentals_report": "",
+            "fundamentals_cache_status": "",
             "sentiment_report": "",
             "news_report": "",
         }

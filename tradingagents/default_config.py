@@ -18,8 +18,11 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_QUICK_THINK_BACKEND_URL":   "quick_think_backend_url",
     "TRADINGAGENTS_LLM_BACKEND_URL":      "backend_url",
     "TRADINGAGENTS_OUTPUT_LANGUAGE":      "output_language",
+    "TRADINGAGENTS_FUNDAMENTAL_RATING_VOCABULARY": "fundamental_rating_vocabulary",
     "TRADINGAGENTS_DECISION_HORIZON":     "decision_horizon",
     "TRADINGAGENTS_SEGMENT_PROFIT_SHARE_THRESHOLD": "segment_profit_share_threshold",
+    "TRADINGAGENTS_SENSITIVITY_CONTROLLING_SHARE_THRESHOLD": "sensitivity_controlling_share_threshold",
+    "TRADINGAGENTS_BUY_MIN_BAND_FLOOR_PCT": "buy_min_band_floor_pct",
     "TRADINGAGENTS_RUN_PURPOSE":          "run_purpose",
     "TRADINGAGENTS_MAX_DEBATE_ROUNDS":    "max_debate_rounds",
     "TRADINGAGENTS_MAX_RISK_ROUNDS":      "max_risk_discuss_rounds",
@@ -29,11 +32,42 @@ _ENV_OVERRIDES = {
     "TRADINGAGENTS_TEMPERATURE":          "temperature",
     "TRADINGAGENTS_LLM_MAX_RETRIES":      "llm_max_retries",
     "TRADINGAGENTS_MAX_TOKENS":           "max_tokens",
+    # Universal validation controls. The packaged config files are the source of
+    # truth; these env vars are genuine runtime overrides only.
+    "TRADINGAGENTS_BASE_CASE_RULE":       "base_case_rule",
+    "TRADINGAGENTS_MIN_CONSENSUS_CONTRIBUTORS": "consensus_min_contributors",
+    "TRADINGAGENTS_PRICE_SECOND_SOURCE_REQUIRED": "price_second_source_required",
+    # Optional point-in-time relative momentum: target vs its local benchmark.
+    # On by default, but only runs when Bloomberg is first in the price chain;
+    # a missing benchmark or non-Bloomberg chain produces no block, not a failure.
+    "TRADINGAGENTS_RELATIVE_MOMENTUM_ENABLED": "relative_momentum_enabled",
+    "TRADINGAGENTS_RELATIVE_MOMENTUM_BENCHMARK": "relative_momentum_benchmark",
+    "TRADINGAGENTS_RELATIVE_MOMENTUM_BETA_WINDOW": "relative_momentum_beta_window",
+    "TRADINGAGENTS_RELATIVE_MOMENTUM_CROSS_CHECK": "relative_momentum_cross_check",
+    # Reuse the Fundamentals Analyst's report when the corpus, analysis date,
+    # model package and prompt-relevant config are unchanged. On by default;
+    # set false to force a fresh analyst call.
+    "TRADINGAGENTS_FUNDAMENTALS_CACHE": "fundamentals_cache_enabled",
+    # Optional second Fundamentals LLM: it reads the same corpus and the draft,
+    # fact-checks it, and returns findings for one revision pass. Off by default;
+    # the interactive CLI offers it and remembers the answer.
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW": "fundamentals_review_enabled",
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW_PROVIDER": "fundamentals_review_provider",
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW_LLM": "fundamentals_review_llm",
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW_BACKEND_URL": "fundamentals_review_backend_url",
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW_TEMPERATURE": "fundamentals_review_temperature",
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW_MAX_TOOL_ROUNDS": "fundamentals_review_max_tool_rounds",
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW_ATTEMPTS": "fundamentals_review_attempts",
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW_MAX_TOKENS": "fundamentals_review_max_tokens",
+    "TRADINGAGENTS_FUNDAMENTALS_REVIEW_REASONING_EFFORT": "fundamentals_review_reasoning_effort",
     # Provider-specific reasoning/thinking knobs (None = each provider's own
     # default). Settable here for non-interactive runs; the CLI also offers an
     # interactive choice, which is skipped when the matching var is set.
     "TRADINGAGENTS_GOOGLE_THINKING_LEVEL":   "google_thinking_level",
     "TRADINGAGENTS_OPENAI_REASONING_EFFORT": "openai_reasoning_effort",
+    "TRADINGAGENTS_REASONING_EFFORT":        "reasoning_effort",
+    "TRADINGAGENTS_QUICK_REASONING_EFFORT":  "quick_reasoning_effort",
+    "TRADINGAGENTS_DEEP_REASONING_EFFORT":   "deep_reasoning_effort",
     "TRADINGAGENTS_ANTHROPIC_EFFORT":        "anthropic_effort",
 }
 
@@ -65,14 +99,20 @@ def _coerce(value: str, reference):
     return value
 
 
+# Counts whose default is unset, so there is no type to infer from. They are
+# still integers: the provider clients validate them again.
+_INT_ENV_KEYS = frozenset({"max_tokens", "fundamentals_review_max_tokens"})
+
+
 def _apply_env_overrides(config: dict) -> dict:
     """Apply TRADINGAGENTS_* env vars to the config dict in-place."""
     for env_var, key in _ENV_OVERRIDES.items():
         raw = os.environ.get(env_var)
         if raw is None or raw == "":
             continue
+        reference = 0 if key in _INT_ENV_KEYS else config.get(key)
         try:
-            config[key] = _coerce(raw, config.get(key))
+            config[key] = _coerce(raw, reference)
         except ValueError as exc:
             raise ValueError(f"Invalid value for {env_var}: {exc}") from exc
     return config
@@ -117,6 +157,9 @@ def build_default_config() -> dict:
     Read when the package is imported, as DEFAULT_CONFIG; call it again to see
     the environment as it is now.
     """
+    from tradingagents import config as _config
+
+    controls = _config.controls()
     return _apply_vendor_env(_apply_env_overrides({
         "results_dir": os.getenv("TRADINGAGENTS_RESULTS_DIR") or os.path.join(_TRADINGAGENTS_HOME, "logs"),
         "data_cache_dir": os.getenv("TRADINGAGENTS_CACHE_DIR") or os.path.join(_TRADINGAGENTS_HOME, "cache"),
@@ -146,6 +189,15 @@ def build_default_config() -> dict:
         "google_thinking_level": None,      # "high", "minimal", etc.
         "openai_reasoning_effort": None,    # "medium", "high", "low"
         "anthropic_effort": None,           # "high", "medium", "low"
+        # Provider-neutral reasoning effort, forwarded to OpenRouter (and used
+        # by OpenAI when its own key is unset). "medium" leaves roughly half of
+        # the output budget for the answer; a model that rejects it keeps its
+        # own default. Set TRADINGAGENTS_REASONING_EFFORT to change it.
+        "reasoning_effort": "medium",
+        # Per-tier overrides. The writer produces a long report, so it needs the
+        # larger share of the budget for text; the RM/PM write short answers.
+        "quick_reasoning_effort": None,
+        "deep_reasoning_effort": None,
         # Sampling temperature, forwarded to every provider when set. None leaves
         # each provider at its own default. Lower values reduce run-to-run
         # variation on models that honor it; reasoning models largely ignore it
@@ -171,10 +223,21 @@ def build_default_config() -> dict:
         # TRADINGAGENTS_DECISION_HORIZON instead. Empty keeps the market
         # analyst's own fallback: a daily-chart timing overlay.
         "decision_horizon": "3-6 months",
+        "fundamental_rating_vocabulary": "Positive, Neutral, Negative",
+        # Optional margin-of-safety policy for a long call. ``None`` keeps the
+        # current qualification ("band floor at or below price"); a number is a
+        # percentage: 0.0 requires the floor to be at or above the price, -5.0
+        # permits a floor up to 5% below it. Applied to every ticker.
+        "buy_min_band_floor_pct": None,
         # A segment carrying this share of disclosed segment profit must have its
         # own forecast revenue, profit and margin for every annual forecast year.
         # General system rule, not a company threshold.
         "segment_profit_share_threshold": 0.60,
+        # A sensitivity row is controlling evidence when its unshocked bridge
+        # line carries at least this share of its target-period bridge. The
+        # rule is fixed before any shock, so a propagation bug cannot hide a
+        # load-bearing driver by zeroing its fair-value impact.
+        "sensitivity_controlling_share_threshold": 0.25,
         # A directional call without a verified valuation needs severe operating
         # deterioration or a cash-flow/balance-sheet/event basis. The thresholds
         # are sector-aware because a 20% OP swing is ordinary for a commodity
@@ -192,6 +255,13 @@ def build_default_config() -> dict:
         # labelled in the report and never teach later runs (a reused spec whose
         # dependencies cannot be verified must not become training feedback).
         "run_purpose": "production",
+        # Universal validation controls, seeded from the packaged config files so
+        # a clean install and a source checkout start from identical defaults.
+        "consensus_min_contributors": controls["consensus"]["min_contributors"],
+        "consensus_providers": controls["consensus"]["providers"],
+        "base_case_rule": controls["conflicts"]["base_case_rule"],
+        "conflict_tolerance": controls["conflicts"]["tolerance"],
+        "price_second_source_required": controls["price"]["second_source_required"],
         # Debate and discussion settings
         "max_debate_rounds": 1,
         "max_risk_discuss_rounds": 1,
@@ -268,6 +338,76 @@ def build_default_config() -> dict:
             ".SA":  "^BVSP",       # B3 Brazil (Ibovespa)
             "":     "SPY",         # default for US-listed tickers (no suffix)
         },
+        # Point-in-time relative momentum: the target against its local
+        # Bloomberg index. This is separate from benchmark_map above, which is
+        # Yahoo notation for the reflection layer (^TWII is not a Bloomberg
+        # security). A suffix absent here returns "not applicable"; set
+        # relative_momentum_benchmark to override, or add the market below.
+        "relative_momentum_enabled": True,
+        "relative_momentum_benchmark": None,
+        "relative_momentum_benchmark_map": {
+            "":      "SPX Index",        # US listing
+            ".TW":   "TWSE Index",       # Taiwan
+            ".TWO":  "TWSE Index",       # Taipei OTC; broad Taiwan benchmark
+            ".T":    "TPX Index",        # Japan, TOPIX
+            ".HK":   "HSI Index",        # Hong Kong
+            ".L":    "UKX Index",        # London
+            ".DE":   "DAX Index",        # Germany
+            ".PA":   "CAC Index",        # France
+            ".AS":   "AEX Index",        # Netherlands
+            ".MI":   "FTSEMIB Index",    # Italy
+            ".MC":   "IBEX Index",       # Spain
+            ".SW":   "SMI Index",        # Switzerland
+            ".TO":   "SPTSX Index",      # Canada
+            ".V":    "SPTSX Index",      # TSX Venture; broad Canada benchmark
+            ".AX":   "AS51 Index",       # Australia
+            ".KS":   "KOSPI Index",      # Korea
+            ".KQ":   "KOSDAQ Index",     # Korea, KOSDAQ
+            ".SI":   "STI Index",        # Singapore
+            ".NZ":   "NZSE50FG Index",   # New Zealand
+            ".JK":   "JCI Index",        # Indonesia
+            ".BK":   "SET Index",        # Thailand
+            ".PS":   "PCOMP Index",      # Philippines
+            ".MX":   "MEXBOL Index",     # Mexico
+            ".SA":   "IBOV Index",       # Brazil
+            ".NS":   "NIFTY Index",      # India, NSE
+            ".BO":   "SENSEX Index",     # India, BSE
+            ".SS":   "SHCOMP Index",     # Shanghai
+            ".SZ":   "SZCOMP Index",     # Shenzhen
+            ".ST":   "OMX Index",        # Sweden
+            ".CO":   "OMXC25 Index",     # Denmark
+            ".HE":   "OMXH25 Index",     # Finland
+            ".VI":   "ATX Index",        # Austria
+            ".BR":   "BEL20 Index",      # Belgium
+            ".LS":   "PSI20 Index",      # Portugal
+            ".IR":   "ISEQ Index",       # Ireland
+            ".IS":   "XU100 Index",      # Turkey
+        },
+        # Bloomberg's default beta window is not documented; the cross-check
+        # pins it to ~one year and the bar-derived beta remains controlling.
+        "relative_momentum_beta_window": 252,
+        "relative_momentum_cross_check": True,
+        # Reuse the Fundamentals Analyst report (and its segment evidence) when
+        # the evidence corpus, analysis date, model package and prompt-relevant
+        # configuration are byte-for-byte unchanged. The cache lives under
+        # data_cache_dir/fundamentals and is cleared by `--clean`.
+        "fundamentals_cache_enabled": True,
+        # Optional second Fundamentals LLM. It uses the deep tier unless the
+        # caller names a provider/model. It is advisory: one review, one revision,
+        # no second review pass, and no new publication gate.
+        "fundamentals_review_enabled": False,
+        "fundamentals_review_provider": None,
+        "fundamentals_review_llm": None,
+        "fundamentals_review_backend_url": None,
+        "fundamentals_review_temperature": 0.0,
+        "fundamentals_review_max_tool_rounds": 6,
+        "fundamentals_review_attempts": 3,
+        # No ceiling of its own: the reviewer uses the provider's maximum, like
+        # every other agent. Set TRADINGAGENTS_FUNDAMENTALS_REVIEW_MAX_TOKENS to
+        # bound it deliberately.
+        "fundamentals_review_max_tokens": None,
+    # The reviewer reasons at the same level as every other agent.
+    "fundamentals_review_reasoning_effort": "medium",
 
     }))
 

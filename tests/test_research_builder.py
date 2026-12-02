@@ -60,6 +60,89 @@ def test_a_valid_model_is_accepted_on_the_first_attempt(tmp_path):
     assert model.valuation.price == 20.0
 
 
+def test_an_empty_builder_response_is_retried_before_a_valid_model(tmp_path):
+    llm = ScriptedLLM("", _valid())
+
+    model, attempts = _build(llm, tmp_path)
+
+    assert llm.calls == 2
+    assert model.ticker == "TEST"
+    assert any("empty" in attempt.lower() for attempt in attempts)
+
+
+def test_a_length_limited_builder_is_retried_with_a_compact_request(tmp_path):
+    class LengthThenValid:
+        def __init__(self, valid):
+            self.valid = valid
+            self.calls = 0
+            self.messages = []
+
+        def invoke(self, messages):
+            self.calls += 1
+            self.messages = messages
+            if self.calls == 1:
+                return AIMessage(
+                    content="", response_metadata={"finish_reason": "length"}
+                )
+            return AIMessage(content=self.valid)
+
+    llm = LengthThenValid(_valid())
+
+    model, attempts = _build(llm, tmp_path)
+
+    assert llm.calls == 2
+    assert model.ticker == "TEST"
+    assert any("output limit" in attempt.lower() for attempt in attempts)
+    assert any(
+        "shorter" in str(message.content).lower() for message in llm.messages
+    )
+
+
+def test_a_length_retry_does_not_consume_the_correction_turn(tmp_path):
+    class LengthThenBrokenThenValid:
+        def __init__(self, broken: str, valid: str):
+            self.responses = [
+                AIMessage(content="", response_metadata={"finish_reason": "length"}),
+                AIMessage(content=broken),
+                AIMessage(content=valid),
+            ]
+            self.calls = 0
+
+        def invoke(self, _messages):
+            self.calls += 1
+            return self.responses.pop(0)
+
+    llm = LengthThenBrokenThenValid(_broken(), _valid())
+
+    model, attempts = _build(llm, tmp_path)
+
+    assert llm.calls == 3
+    assert model.ticker == "TEST"
+    assert any("output limit" in attempt.lower() for attempt in attempts)
+    assert any("does not sum" in attempt for attempt in attempts)
+
+
+def test_reasoning_blocks_are_not_treated_as_model_json():
+    response = AIMessage(
+        content=[
+            {"type": "reasoning", "text": "internal reasoning"},
+            {"type": "text", "text": '{"a": 1}'},
+        ]
+    )
+
+    assert builder._content(response) == '{"a": 1}'
+
+
+def test_a_fair_value_basis_outside_the_share_bases_is_normalised():
+    model = spec()
+    model.valuation.fair_value_basis = "full_share"
+
+    builder._normalise_valuation_basis(model)
+
+    assert model.valuation.fair_value_basis == "basic"
+    assert any("Fair-value basis" in warning for warning in model.warnings)
+
+
 def test_one_failed_check_is_handed_back_and_corrected(tmp_path):
     llm = ScriptedLLM(_broken(), _valid())
     model, attempts = _build(llm, tmp_path)
@@ -70,7 +153,7 @@ def test_one_failed_check_is_handed_back_and_corrected(tmp_path):
 
 
 def test_a_model_that_never_ties_is_rejected(tmp_path):
-    llm = ScriptedLLM(_broken(), _broken())
+    llm = ScriptedLLM(_broken(), _broken(), _broken())
     dump = tmp_path / "failed.json"
     with pytest.raises(ModelError, match="could not build a valid forecast"):
         builder.build_spec(
@@ -86,6 +169,33 @@ def test_non_json_is_reported_as_such(tmp_path):
     llm = ScriptedLLM("Here is my model: it will grow.", _valid())
     _model, attempts = _build(llm, tmp_path)
     assert "did not return a JSON object" in attempts[0]
+
+
+def test_a_truncated_json_gets_a_compact_retry_not_a_correction(tmp_path):
+    truncated = AIMessage(
+        content=_valid()[:200], response_metadata={"finish_reason": "length"}
+    )
+
+    class TruncatingLlm:
+        def __init__(self):
+            self.calls = 0
+            self.seen = []
+
+        def invoke(self, messages):
+            self.calls += 1
+            self.seen.append(messages)
+            return truncated if self.calls == 1 else AIMessage(content=_valid())
+
+    llm = TruncatingLlm()
+
+    model, attempts = _build(llm, tmp_path)
+
+    assert model.ticker == "TEST"
+    assert llm.calls == 2
+    # The retry asks for the same object shorter, instead of spending one of
+    # the correction turns on a defect the model never saw.
+    assert "shorter" in llm.seen[1][-1].content.lower()
+    assert "JSON" in attempts[0]
 
 
 def test_code_fences_are_stripped():
@@ -223,7 +333,7 @@ def test_the_filings_numbers_override_the_models_restatement(tmp_path):
 def test_without_the_overlay_a_misquoted_base_fails(tmp_path):
     data = spec().to_dict()
     data["guidance"]["FY25"]["revenue"] = 999.0
-    llm = ScriptedLLM(json.dumps(data), json.dumps(data))
+    llm = ScriptedLLM(json.dumps(data), json.dumps(data), json.dumps(data))
     with pytest.raises(ModelError, match="could not build a valid forecast"):
         _build(llm, tmp_path)
 
@@ -344,6 +454,20 @@ def test_the_builder_retries_after_a_bare_net_debt_number(tmp_path):
     assert llm.calls == 2
     assert any("components" in attempt for attempt in attempts)
     assert model.ticker == "TEST"
+
+
+def test_the_builder_prompt_carries_the_capacity_year_map():
+    prompt = builder.build_prompt(
+        ticker="TEST", company="Test Corp", as_of="2026-10-28",
+        facts_text="facts", index_text="idx", excerpts="ex", price=20.0,
+        unit="USD_m", currency="USD",
+        capacity_map={2027: 30.0, 2028: 17.0},
+    )
+
+    assert "CAPACITY GROWTH BY YEAR" in prompt
+    assert "2027: 30%" in prompt
+    assert "2028: 17%" in prompt
+    assert "neighbouring year" in prompt
 
 
 def test_net_debt_and_the_ev_multiple_reach_the_builder_prompt():

@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>5274.TW 2026-11-30 Hold (PUBLISHED WITH QUALIFICATION): TradingAgents report</title>
+<style>
+:root {
+  --paper: #fbfbfa; --ink: #1c2126; --muted: #5d6670; --rule: #e2e5e8; --wash: #f2f4f5;
+  --accent: #087a59; --up: #087a59; --down: #b4372f; --level: #5d6670; --edge: #d3d8dc; --mark: #878f97;
+  --serif: Charter, "Bitstream Charter", "Sitka Text", Cambria, Georgia, serif;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #131a1f; --ink: #e4e8eb; --muted: #9aa6af; --rule: #263239; --wash: #1a242a;
+    --accent: #14c290; --up: #14c290; --down: #ef6f63; --level: #9aa6af; --edge: #3d4c55; --mark: #66737c;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--paper); color: var(--ink);
+  font: 17px/1.62 var(--serif); font-kerning: normal;
+}
+.page { max-width: 46rem; margin: 0 auto; padding: 3.5rem 1.5rem 6rem; }
+main h2, main h3 { scroll-margin-top: 1rem; }
+a { color: var(--accent); text-underline-offset: 0.15em; }
+h1, h2, h3, h4 { text-wrap: balance; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.masthead { padding-bottom: 1.75rem; border-bottom: 1px solid var(--rule); }
+.masthead h1 {
+  margin: 0; font: 600 2.6rem/1.1 var(--sans); letter-spacing: -0.02em;
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2em 0.5em;
+}
+.masthead .rating { font-weight: 500; }
+.rating.up { color: var(--up); } .rating.down { color: var(--down); } .rating.level { color: var(--level); }
+.rating.review { color: var(--muted); font-style: italic; }
+.masthead .date { margin: 0.55rem 0 1.5rem; font: 1rem/1.4 var(--sans); color: var(--muted); }
+.run { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 0.45rem 1.25rem;
+  font: 0.85rem/1.5 var(--sans); }
+.run > div { display: contents; }
+.run dt { color: var(--muted); }
+.run dd { margin: 0; overflow-wrap: anywhere; }
+.run .note dd { color: var(--down); }
+.field { display: inline-block; margin: 0 0.15rem 0.15rem 0; padding: 0 0.4rem; border: 1px solid var(--edge);
+  border-radius: 4px; background: var(--wash); font: 0.8rem/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.run .group { display: inline-block; margin-right: 0.9rem; white-space: nowrap; }
+.run .group > .name { color: var(--muted); margin-right: 0.3rem; }
+.run .then { color: var(--muted); margin: 0 0.2rem; }
+
+/* The sections: listed under the header on narrow screens. On wide ones, a
+   quiet rail centred on the left edge (numerals for the sections, short bars
+   for their agents) that opens into the full list when pointed at or focused. */
+.contents { margin: 2.25rem 0 0; font: 0.9rem/1.45 var(--sans); }
+.contents ul { margin: 0; padding: 0; list-style: none; }
+.contents > ul > li { margin: 0 0 0.75rem; }
+.contents ul ul { margin-top: 0.2rem; padding-left: 1.6rem; font-size: 0.85rem; }
+.contents ul ul li { margin: 0.1rem 0; }
+.contents a { display: flex; align-items: center; gap: 0.6rem; color: var(--muted); text-decoration: none; }
+.contents > ul > li > a { color: var(--ink); }
+.contents .num { min-width: 1.6rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.contents .bar { display: none; }
+.contents a:hover .label, .contents a:focus-visible .label { color: var(--accent); text-decoration: underline; }
+.to-top { position: fixed; right: 1rem; bottom: calc(1rem + env(safe-area-inset-bottom));
+  padding: 0.25rem 0.6rem; border: 1px solid var(--edge); border-radius: 4px; background: var(--paper);
+  color: var(--muted); font: 0.8rem/1.4 var(--sans); text-decoration: none; }
+
+@media (min-width: 60rem) {
+  .contents { position: fixed; left: 1rem; top: 50%; transform: translateY(-50%); z-index: 1;
+    max-height: 86vh; overflow-y: auto; overscroll-behavior: contain; margin: 0;
+    padding: 0.7rem 0.9rem; border: 1px solid transparent; border-radius: 6px;
+    transition: background-color 0.15s, border-color 0.15s, box-shadow 0.15s; }
+  .contents > ul > li { margin: 0 0 0.35rem; }
+  .contents ul ul { margin-top: 0; padding-left: 0; }
+  .contents ul ul li { margin: 0; }
+  /* Marks reach 3:1 contrast and rows 24px, the WCAG 2.2 floors for a control's
+     visual cue and its pointer target. */
+  .contents a { min-height: 1.5rem; }
+  .contents .num { min-width: 1.4rem; }
+  .contents .bar { display: block; flex: none; width: 1.25rem; height: 2px; margin-left: 0.2rem;
+    border-radius: 1px; background: var(--mark); }
+  .contents .label { max-width: 0; opacity: 0; overflow: hidden; white-space: nowrap;
+    transition: opacity 0.15s, max-width 0.2s; }
+  .contents:hover, .contents:focus-within { background: var(--paper); border-color: var(--rule);
+    box-shadow: 0 6px 24px rgb(0 0 0 / 0.08); }
+  .contents:hover .label, .contents:focus-within .label { max-width: 18rem; opacity: 1; }
+  .contents a:hover .bar, .contents a:focus-visible .bar { background: var(--accent); }
+  .to-top { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .contents, .contents .label { transition: none; }
+}
+
+/* The maker's credit: one quiet line at the foot. */
+.credit { margin-top: 4.5rem; padding-top: 1.25rem; border-top: 1px solid var(--rule);
+  color: var(--muted); font: 0.8rem/1.4 var(--sans); }
+
+/* Three levels of separation: the five groups, the agents within a group, and
+   breaks an agent draws inside its own text. */
+main h2 {
+  margin: 4.5rem 0 0.25rem; padding-top: 1.5rem; border-top: 2px solid var(--ink);
+  font: 600 1.45rem/1.3 var(--sans); letter-spacing: -0.01em;
+}
+main section:first-child h2 { margin-top: 3rem; }
+main h3 { margin: 2.75rem 0 0.75rem; padding-top: 1.1rem; border-top: 1px solid var(--rule);
+  font: 600 1.15rem/1.35 var(--sans); color: var(--accent); }
+main h2 + h3 { margin-top: 1.25rem; padding-top: 0; border-top: 0; }
+main h4, main h5, main h6 { margin: 1.75rem 0 0.5rem; font: 600 1rem/1.4 var(--sans); }
+main h5, main h6 { color: var(--muted); }
+main p, main ul, main ol { margin: 0 0 1rem; }
+main li { margin: 0.25rem 0; }
+main strong { font-weight: 650; }
+main blockquote { margin: 1.25rem 0; padding: 0.1rem 0 0.1rem 1rem; border-left: 3px solid var(--rule);
+  color: var(--muted); }
+main code { font: 0.88em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--wash); padding: 0.1em 0.3em; border-radius: 3px; }
+main pre { background: var(--wash); padding: 0.9rem 1rem; border-radius: 4px; overflow-x: auto; }
+main pre code { background: none; padding: 0; }
+main hr { width: 3rem; margin: 2rem auto; border: 0; border-top: 1px solid var(--rule); }
+
+.table { overflow-x: auto; margin: 0 0 1.25rem; }
+table { border-collapse: collapse; width: 100%; font: 0.86rem/1.45 var(--sans);
+  font-variant-numeric: tabular-nums; }
+th, td { padding: 0.45rem 0.7rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--rule); }
+th { font-weight: 600; border-bottom-color: var(--muted); }
+tbody tr:last-child td { border-bottom: 0; }
+
+@media (max-width: 34rem) {
+  body { font-size: 16px; }
+  .page { padding: 2rem 1rem 3rem; }
+  .masthead h1 { font-size: 2rem; }
+  .run { grid-template-columns: 1fr; gap: 0 0; }
+  .run dd { margin-bottom: 0.45rem; }
+  .run .group { white-space: normal; }
+}
+@media print {
+  :root { --paper: #fff; --ink: #000; --muted: #444; --rule: #bbb; --accent: #000; --wash: #f2f2f2;
+    --edge: #bbb; --up: #087a59; --down: #b4372f; --level: #444; }
+  body { font-size: 11pt; }
+  .table { overflow: visible; }
+  .page { max-width: none; padding: 0; }
+  .contents, .to-top { display: none; }
+  main h2 { break-before: page; border-top: 0; margin-top: 0; }
+  main section:first-child h2 { break-before: auto; }
+  main h3, main h4 { break-after: avoid; }
+  a { color: inherit; text-decoration: none; }
+  table { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<div class="page" id="top">
+<header class="masthead">
+<h1><span class="ticker">5274.TW</span> <span class="rating review">Hold (PUBLISHED WITH QUALIFICATION)</span></h1>
+<p class="date">Analysis of 2026-11-30</p>
+<dl class="run"><div class="detail"><dt>Generated</dt><dd>2026-11-30 03:38 UTC</dd></div><div class="detail"><dt>Deep model</dt><dd><span class="field">openrouter</span> <span class="field">deepseek/deepseek-v4.1-flash-1017</span></dd></div><div class="detail"><dt>Quick model</dt><dd><span class="field">openrouter</span> <span class="field">deepseek/deepseek-v4.1-flash-1017</span></dd></div><div class="detail"><dt>Analysts</dt><dd><span class="field">market</span> <span class="field">fundamentals</span></dd></div><div class="detail"><dt>Debate rounds</dt><dd><span class="group"><span class="name">research</span><span class="field">3</span></span> <span class="group"><span class="name">risk</span><span class="field">3</span></span></dd></div><div class="detail"><dt>Data vendors</dt><dd><span class="group"><span class="name">Prices</span><span class="field">bloomberg</span> <span class="then">→</span> <span class="field">yfinance</span></span> <span class="group"><span class="name">Indicators</span><span class="field">bloomberg</span> <span class="then">→</span> <span class="field">yfinance</span></span> <span class="group"><span class="name">Fundamentals</span><span class="field">bloomberg</span> <span class="then">→</span> <span class="field">sec_edgar</span> <span class="then">→</span> <span class="field">yfinance</span></span> <span class="group"><span class="name">News</span><span class="field">yfinance</span></span> <span class="group"><span class="name">Macro</span><span class="field">fred</span></span> <span class="group"><span class="name">Prediction markets</span><span class="field">polymarket</span></span></dd></div><div class="detail"><dt>Version</dt><dd>TradingAgents 0.7.0</dd></div><div class="detail"><dt>Decision integrity</dt><dd>validated</dd></div><div class="detail"><dt>PUBLICATION_STATUS</dt><dd>OK_WITH_QUALIFICATION</dd></div><div class="detail"><dt>OPERATING_MODEL_ARITHMETIC</dt><dd>VERIFIED</dd></div><div class="detail"><dt>MODEL_NODE_MAPPING</dt><dd>PARTIAL</dd></div><div class="detail"><dt>DRIVER_METADATA</dt><dd>MATERIAL_GAPS (15 material gap(s))</dd></div><div class="detail"><dt>PROVISIONAL_DECISION</dt><dd>HOLD</dd></div><div class="detail"><dt>PUBLISHED_DECISION</dt><dd>HOLD</dd></div><div class="detail"><dt>FORECAST_BUILD_TYPE</dt><dd>NOT_APPLICABLE</dd></div><div class="detail"><dt>BOTTOM_UP_CLAIM_ALLOWED</dt><dd>TRUE</dd></div><div class="detail"><dt>OPERATING_MODEL_CONFIDENCE</dt><dd>VERIFIED</dd></div><div class="detail"><dt>PUBLICATION_QUALIFICATIONS</dt><dd>model-node sensitivity is UNVERIFIED; model-node mapping is PARTIAL (3 failed); driver metadata has 15 gap(s); verification passed with a qualification; presentation: unresolved placeholder &#x27;not stated&#x27; at line 237: &#x27;Fair value**: 9,602–16,461 (base not stated) **Time horizon**: 3-6 months (to end-May 2027) --- **&#x27;; presentation auto-repair: duplicated base label (1)</dd></div><div class="detail"><dt>DECISION_SAFETY_CHECK</dt><dd>PASS</dd></div><div class="detail"><dt>DECISION_PROCESS_CHECK</dt><dd>PASS</dd></div><div class="detail"><dt>PRODUCTION_READY</dt><dd>FALSE</dd></div><div class="detail"><dt>PRODUCTION_REASONS</dt><dd>model status is PASS_WITH_QUALIFICATION; model-node sensitivity is UNVERIFIED; model-node mapping is PARTIAL (3 failed); driver metadata has 15 gap(s); verification passed with a qualification; the recorded model status is PASS_WITH_QUALIFICATION, not VERIFIED</dd></div><div class="detail"><dt>Price</dt><dd>9,600 (VERIFIED_CLOSE, as of 2026-11-27, LAST_CLOSE, COMPLETE_OFFICIAL_CLOSE, last completed close)</dd></div></dl>
+</header>
+<nav class="contents" aria-label="Sections"><ul><li><a href="#s1"><span class="num">Validation</span> <span class="label"></span></a><ul><li><a href="#s1-1"><span class="bar"></span> <span class="label">Validation</span></a></li></ul></li><li><a href="#s2"><span class="num">Executive Summary</span> <span class="label"></span></a><ul><li><a href="#s2-1"><span class="bar"></span> <span class="label">Executive Summary</span></a></li></ul></li><li><a href="#s3"><span class="num">Fundamental Summary</span> <span class="label"></span></a><ul><li><a href="#s3-1"><span class="bar"></span> <span class="label">Fundamental Summary</span></a></li></ul></li><li><a href="#s4"><span class="num">Forecast and Valuation</span> <span class="label"></span></a><ul><li><a href="#s4-1"><span class="bar"></span> <span class="label">Forecast and Valuation</span></a></li></ul></li><li><a href="#s5"><span class="num">Debate Summary</span> <span class="label"></span></a><ul><li><a href="#s5-1"><span class="bar"></span> <span class="label">Debate Summary</span></a></li></ul></li><li><a href="#s6"><span class="num">Technical Summary</span> <span class="label"></span></a><ul><li><a href="#s6-1"><span class="bar"></span> <span class="label">Technical Summary</span></a></li></ul></li><li><a href="#s7"><span class="num">Catalysts and Risks</span> <span class="label"></span></a><ul><li><a href="#s7-1"><span class="bar"></span> <span class="label">Catalysts and Risks</span></a></li></ul></li><li><a href="#s8"><span class="num">Portfolio Manager Decision</span> <span class="label"></span></a><ul><li><a href="#s8-1"><span class="bar"></span> <span class="label">Portfolio Manager Decision</span></a></li></ul></li></ul></nav>
+<main>
+<section id="s1"><h2>Validation</h2><div id="s1-1"><p><strong>Validation status</strong>: PASS_WITH_QUALIFICATION.</p>
+<ul>
+<li>Qualification (non-controlling): model-node sensitivity is UNVERIFIED</li>
+<li>Qualification (non-controlling): model-node mapping is PARTIAL (3 failed)</li>
+<li>Qualification (non-controlling): driver metadata has 15 gap(s)</li>
+<li>Qualification (non-controlling): verification passed with a qualification</li>
+<li>Qualification (non-controlling): presentation: unresolved placeholder 'not stated' at line 237: 'Fair value**: 9,602–16,461 (base not stated) <strong>Time horizon</strong>: 3-6 months (to end-May 2027) --- **'</li>
+<li>Qualification (non-controlling): presentation auto-repair: duplicated base label (1)</li>
+</ul>
+</div></section><section id="s2"><h2>Executive Summary</h2><div id="s2-1"><p><strong>Structured actions</strong>: Rating: Hold; Decision horizon: 3-6 months. Controlling fair value 9,602–16,461 (band midpoint 38x 13,032) vs price 9,600.</p>
+<p>Hold 5274.TW with a Neutral absolute view: 28.0x FY2027E EPS of 342.9 is at the cycle-trough multiple, but the forecast is within 1.1% of consensus and the entire upside is multiple expansion, so there is no earnings edge to buy before the 4Q26 ramp prints. Existing holders should hold and not add; new money should wait for the November/December monthly revenue that tests the guided NT$6.6-6.8bn quarter, after which a first partial position is justified on the fundamental print plus a completed close above the 10-EMA of 9,654.84. Sizing is capped by ATR at 10.7% of price and limit-down gap risk, not by conviction; a close below 8,730 or a monthly print at/below NT$2.0bn forces review. Modelled band 9,602–16,461; band floor +0.0%, band high +71.5% vs 9,600.</p>
+</div></section><section id="s3"><h2>Fundamental Summary</h2><div id="s3-1"><h3>Key drivers | 5274.TW sells the out-of-band management silicon inside servers and, increasingly, the surrounding rack: a baseboard management controller (BMC) per server or tray, satellite management controllers (SMC/BIC) per accelerator or compute card, PRoT security chips, and I/O expanders. It is the number-one BMC supplier, fabless-lite with 120 employees, and management positions the franchise vertically across component-, server- and rack-level management [PRES p.5, p.21–30; BRK-NOV]. Revenue is therefore a function of server unit volumes, silicon content per server/rack, ASP (product generation), and the price/cost spread. | Driver | Latest evidence | Forecast impact | Source class |  | |---|---|---|---|---|---| |  | --- | --- | --- | --- |  | |  | Server unit demand | 2027F worldwide servers +18% (general +12%, AI +53%); AI penetration 16%→21% [DEMAND §1] | Underpins +2.7bn BMC core volume in FY2027 bridge | EXTERNAL_ESTIMATE |  | |  | AST2700 ramp (volume × ASP) | 1.5mn units 2026 → 10mn+ 2027; ~50% ASP uplift; 18%/43% of regular BMC in 2027/28; adopted on Trainium 3, TPU v8, AMD Helios, Rubin Ultra | +6.5bn FY2027 revenue; largest single sensitivity (−NT$684/share if 2027 units fall to ~8mn) | COMPANY_GUIDANCE (units) / ANALYST_ASSUMPTION (ASP) |  | |  | Price increase (Dec 2026) | ~20% across all BMC lines per JPM/UBS/CLSA/HSBC; ~10% effective 1 Dec 2026 per Citi — <strong>sources conflict</strong> | +2.0bn FY2027 carryover; a 10% hike instead of 20% cuts FY2027 revenue by ~0.8bn and fair value by ~NT$365/share | Analyst assumption on a conflicted fact |  | |  | Supply / capacity | BT substrate bottleneck easing via E-glass qualification (2H26), a second OSAT, and 2-year LTAs with two OSATs; market under-supplied until 2Q27 | Gates the 4Q26 step; no capacity row in the model is established | COMPANY_GUIDANCE |  | |  | Mix: peripheral controllers | Networking switches, power shelves, CDUs now &gt;15% of shipments (JPM), 15–20% of demand vs 10% prior assumption (Citi) | Supportive of ASP/mix; part of the residual new-product line | EXTERNAL_ESTIMATE |  | |  | Mini BMC (AST1040/1080/1840) | Shipments broadly flat YoY in 2026, concentrated at Meta; 4.5/4.6/4.8mn units 2026/27/28 | AST1840 mass production 2H27 — mostly FY2028 | EXTERNAL_ESTIMATE |  | |  | Competition | Marvell XPU-class rack/cluster silicon; brokers uniformly read it as complementary, with 2–3 year qualification cycles; Nuvoton remains the incumbent challenger | Not in the FY2026–28 numbers; a de-rating risk rather than an earnings risk inside 6 months | EXTERNAL_ESTIMATE |  | |  | End-market concentration | No customer disclosed. Indirect: Meta drives mini BMC; hyperscalers drive BMC | Unquantifiable from the corpus | DERIVED / gap |  | <strong>Disclosure gaps.</strong> The company does not disclose revenue by product line, customer, geography, unit shipments, ASP, backlog or book-to-bill; the presentation names two product groups (Cloud &amp; Enterprise; Smart AV) without any financial split, and the verified model confirms no segment revenue or operating profit exists [PRES p.5; model warning]. Unit and ASP assumptions therefore come from broker notes rather than company data, and the &quot;new products&quot; line in the bridge is a residual, not an independently supported driver. ## 4. Forecast and bridges | NT$ bn (EPS in NT$) | FY2025A | FY2026E | FY2027E | FY2028E | |---|---:|---:|---:|---:| | Revenue | 9.1 | 18.8 (18.2–19.0) | 31.0 (28.5–32.5) | 41.2 (37.0–44.0) | | Gross margin | 68.0% | ~69.4% | ~69.0% | ~68.9% | | Operating profit | 4.7 | 9.9 | 17.4 | 23.5 | | Operating margin | 51.3% | 52.7% | 56.0% | 57.1% | | Net income | 3.9 | 8.3 | 14.3 | 19.1 | | Diluted EPS | 94.5 adj. (103.92 reported) | 202.8 | 342.9 | 459.3 | | Free cash flow | n/a | 7.5 | 13.5 | 18.1 | | Annual figures are the verified model; gross margin is my own estimate anchored on 9M26 actual 70.2%, 4Q26 guidance of 67–68% and consensus 69.7%/69.1%/68.9% [FILING-Q3 p.2; BRK-OCT; CONS]. FY2025 reported EPS of NT$103.92 is pre-share-issue; the model's NT$94.5 is the Bloomberg-adjusted, post-issue comparable [PRES p.7; CONS]. FCF is my calculation (section 5). The ranges are my own, derived from the ranked sensitivity table. <strong>Model versus guidance.</strong> The FY2026 revenue difference (+1.6%) exists only because the model uses HSBC's NT$7.0bn 4Q26 estimate instead of management's NT$6.7bn guidance midpoint [BRK-OCT; model warning]. <strong>Model versus consensus.</strong> FY2027 revenue is +1.1% above consensus on a slightly more aggressive AST2700/price build; FY2028 net profit is 1.9% below consensus purely on tax: consensus implies an 18% effective rate while the model's bridge implies ~20.4%, in line with the 20.42% reported in Q3 [CONS; FILING-Q3 p.2]. | Driver | Assumption | Range | Source class | Evidence | Affected line |  | |---|---|---|---|---|---|---|---| |  | --- | --- | --- | --- | --- | --- |  | |  | Q4 FY2026 revenue | NT$7.0bn | 6.5–7.0 | ANALYST_ASSUMPTION | Guidance 6.6–6.8bn; Oct actual 2.03bn | FY2026 revenue, all downstream |  | |  | FY2027 AST2700 | 10mn+ units, ~50% ASP uplift | 8–11mn | COMPANY_GUIDANCE / ANALYST | JPM, Citi, BofA all carry 10mn+ | +6.5bn revenue |  | |  | December price hike | ~20% across BMC lines | 10–20% | ANALYST (conflicted) | JPM/UBS/CLSA/HSBC vs Citi ~10% | +2.0bn revenue |  | |  | Gross margin | 69.0% flat | 67.5–70.0% | ANALYST | 9M26 70.2%; 4Q guide 67–68%; consensus 69.1% | GP on incremental revenue |  | |  | Opex growth | +31% (to NT$4.1bn) | +25–40% | ANALYST | 9M26 opex ratio 17.4%; CSU/bonus surprises | −0.971bn |  | |  | Effective tax rate | ~20.4% | 19–21% | ANALYST | 3Q26 20.42%; 9M26 19.7% | Net income |  | |  | Share count | 41.583m | 41.583m | COMPANY_ACTUAL | Post share issue [FILING-Q3 p.4] | EPS |  | <strong>Revenue bridge, FY2026E → FY2027E</strong> (base 18.8) | Line | NT$ bn | Note | |---|---:|---| | FY2026E base | 18.8 | Model forecast | | AST2700 ramp and ~50% ASP uplift | +6.5 | 10mn+ vs 1.5mn units; ~50% ASP premium | | Dec-2026 price increase carryover | +2.0 | ~20% applied to roughly half of FY2027 volume | | BMC core volume (AI + general servers) | +2.7 | AI servers 3,302k→5,043k; general 17,025k→19,040k [DEMAND §1] | | New products: PFR, I/O expander, mini BMC | +1.0 | <strong>Residual plug — not independently supported</strong> | | FY2027E | 31.0 | Sums: 18.8 + 12.2 | <strong>Operating-profit bridge, FY2026E → FY2027E</strong> | Line | NT$ bn | |---|---:| | FY2026E operating profit | 9.9 | | Gross profit on +12.2bn revenue at 69.0% | +8.4 | | Operating expense growth and CSU/R&amp;D | −1.0 | | FY2027E operating profit | 17.4 | The implied incremental operating margin is 61.0% (model-derived metric). That is high and should be challenged: it requires opex to fall from 16.3% of revenue to 13.3% while revenue grows 65%. Historically the opex ratio has risen (16.4% in Q3 FY2025 to 17.4% in 9M26). The model's opex line already assumes +31% absolute growth, which is generous on headcount of 120 but tight given two consecutive CSU/bonus overruns; I would not underwrite a higher margin than 56%. <strong>Net-income and EPS bridge, FY2026E → FY2027E</strong> | Line | Value | |---|---:| | Operating profit increase | +7.4 | | Tax and non-operating items (incl. rising absolute tax at ~20.4%) | −1.5 | | Net income | 14.3 | | Diluted shares | 41.583m | | Diluted EPS | 342.9 | <strong>FY2027E → FY2028E revenue bridge</strong> (base 31.0): AST2700 penetration to 43% +5.5, new products AST2705/AST2800 sampling/AST1840 +2.7, AI-server and ASIC demand +2.0 = 41.2. Operating profit 23.5 via +7.0 gross profit and −0.9 opex; net income 19.1. ## 5. Cash flow and inventory | Item (NT$ m) | 9M FY2026 | FY2026E | FY2027E | Formula / source | |---|---:|---:|---:|---| | Operating cash flow | 5,447 | 7,980 | 14,200 | FILING-Q3 p.5; E = NI + D&amp;A − WC | | Capex (PP&amp;E + intangibles) | 354.7 | 500 | 700 | 339.1 + 15.6 [FILING-Q3 p.6] | | Free cash flow | 5,093 | 7,480 | 13,500 | OCF − capex | | FCF conversion | 96.8% | 90% | 95% | FCF ÷ net income | | Inventory | 784.6 | n/a | n/a | FILING-Q3 p.1 (vs 279.7 at 31-Dec-25) | | Inventory days | 41.3 | ~45 | ~45 | avg inventory 532.1 ÷ COGS 3,514.6 × 273 | | DSO | 52.7 | ~55 | ~55 | avg AR 2,279.7 ÷ revenue 11,804.4 × 273 | | DPO | 75.2 | ~78 | ~78 | avg AP 968.5 ÷ COGS 3,514.6 × 273 | | Cash conversion cycle | 18.8 days | ~22 | ~22 | DSO + inventory days − DPO | | Gross debt | 400.0 | n/a | n/a | Short-term borrowings [FILING-Q3 p.1] | | Lease liabilities | 317.8 | n/a | n/a | 41.7 current + 276.1 non-current | | Cash and equivalents | 4,624.0 | n/a | n/a | FILING-Q3 p.1 | | <strong>Net cash</strong> | <strong>3,906.2</strong> | n/a | n/a | debt + leases − cash | | Financial investments (not treated as cash) | 4,900.7 | n/a | n/a | 3,495.6 amortised cost + 876.2 FVTPL + 529.0 FVOCI | All ratios use average balances over the nine-month period (273 days) and are my calculations from [FILING-Q3 p.1, p.5–6]. On period-end rather than average balances, inventory days would be 60.9 and DSO 68.3 — reported here as a conservative cross-check. <strong>Quality assessment.</strong> FCF conversion of 97% is genuinely high, capex is 3% of revenue, and the company is debt-free apart from a NT$400m working-capital draw. The working-capital movement is a <strong>benign pre-build, not a warning</strong>: receivables rose NT$1,347m and inventory NT$505m over nine months, but payables rose NT$705m and employee-compensation accruals NT$365m, leaving net working capital a modest NT$292m drag for +77.7% revenue growth [FILING-Q3 p.5]. Inventory at 41 days of COGS is low in absolute terms for a company building toward a 40% QoQ revenue step. The genuine watch item is that Q4 will consume cash: revenue rising from NT$4.8bn to ~NT$6.8bn mechanically builds receivables of order NT$1.2–1.4bn, which is why I model FY2026 FCF conversion at 90% rather than the 9M26 97%. A rise in inventory days above ~60 with flat monthly revenue would be the first hard evidence of the ODM component build brokers warn about [BRK-NOV]. Dividends consumed NT$3,024m in 9M26 (NT$80/share on the old 37.8m shares, a 77% payout) plus a 10% stock dividend from capital surplus [FILING-Q3 p.4; PRES p.7, p.19].</h3>
+<p><em>Section shortened for length. Further detail is in <code>appendix.md</code>.</em></p>
+</div></section><section id="s4"><h2>Forecast and Valuation</h2><div id="s4-1"><p><strong>Valuation status</strong>: Mechanically verified; valuation multiple is an analyst assumption.</p>
+<h3>Forecast</h3>
+<p>Annual figures:</p>
+<ul>
+<li>FY2025 (actual): revenue 9.1, operating profit 4.7, margin 51.3%, net profit 3.9, EPS period_end_net 94.5, EPS diluted_average 94.5, EPS full_conversion 94.5</li>
+<li>FY2026 (forecast): revenue 18.8, operating profit 9.9, margin 52.7%, net profit 8.3, EPS period_end_net 199.1, EPS diluted_average 202.8, EPS full_conversion 199.1</li>
+<li>FY2027 (forecast): revenue 31.0, operating profit 17.4, margin 56.0%, net profit 14.3, EPS period_end_net 342.9, EPS diluted_average 342.9, EPS full_conversion 342.9</li>
+<li>FY2028 (forecast): revenue 41.2, operating profit 23.5, margin 57.1%, net profit 19.1, EPS period_end_net 459.3, EPS diluted_average 459.3, EPS full_conversion 459.3</li>
+</ul>
+<h3>Capacity schedule</h3>
+<p>Capacity schedule: NOT ESTABLISHED. A bridge line names a capacity source, but no capacity row states its basis; do not quote an average.</p>
+<h3>Guidance versus model</h3>
+<p>Management guidance versus the model (guidance is management's number, kept for reference — the model forecasts independently):</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Period</th>
+<th>Metric</th>
+<th>Guidance</th>
+<th>Model</th>
+<th>Variance</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FY2026</td>
+<td>Revenue</td>
+<td>18.5</td>
+<td>18.8</td>
+<td>+1.6%</td>
+</tr>
+<tr>
+<td>FY2026</td>
+<td>Operating profit</td>
+<td>9.7</td>
+<td>9.9</td>
+<td>+2.6%</td>
+</tr>
+<tr>
+<td>FY2026</td>
+<td>Net profit</td>
+<td>8.1</td>
+<td>8.3</td>
+<td>+2.9%</td>
+</tr>
+</tbody>
+</table></div>
+<h3>Consensus versus model</h3>
+<p>External consensus (Bloomberg consensus file (ASPEED Bloomberg consensus file)), model versus consensus:</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Period</th>
+<th>Metric</th>
+<th>Consensus</th>
+<th>Model</th>
+<th>Variance</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FY2026</td>
+<td>Revenue</td>
+<td>18.3</td>
+<td>18.8</td>
+<td>+2.6%</td>
+</tr>
+<tr>
+<td>FY2026</td>
+<td>Operating profit</td>
+<td>9.9</td>
+<td>9.9</td>
+<td>+0.0%</td>
+</tr>
+<tr>
+<td>FY2026</td>
+<td>Net profit</td>
+<td>8.3</td>
+<td>8.3</td>
+<td>+0.0%</td>
+</tr>
+<tr>
+<td>FY2027</td>
+<td>Revenue</td>
+<td>30.7</td>
+<td>31.0</td>
+<td>+1.1%</td>
+</tr>
+<tr>
+<td>FY2027</td>
+<td>Operating profit</td>
+<td>17.2</td>
+<td>17.4</td>
+<td>+1.1%</td>
+</tr>
+<tr>
+<td>FY2027</td>
+<td>Net profit</td>
+<td>14.2</td>
+<td>14.3</td>
+<td>+0.5%</td>
+</tr>
+<tr>
+<td>FY2028</td>
+<td>Revenue</td>
+<td>41.2</td>
+<td>41.2</td>
+<td>-0.0%</td>
+</tr>
+<tr>
+<td>FY2028</td>
+<td>Operating profit</td>
+<td>23.5</td>
+<td>23.5</td>
+<td>+0.0%</td>
+</tr>
+<tr>
+<td>FY2028</td>
+<td>Net profit</td>
+<td>19.5</td>
+<td>19.1</td>
+<td>-1.9%</td>
+</tr>
+<tr>
+<td>Note: the external consensus has no FY2025 row, so that year was not checked against it. Where the model has a reported figure for the year (a filing, or the vendor's annual statement) that figure is used; a derived one is not independently verified.</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table></div>
+<h3>Valuation</h3>
+<p>Valuation: price 9,600 TWD (VERIFIED_CLOSE, as of 2026-11-27), FY2027 EPS 342.9 on diluted_average, P/E 28.0x, fair value 9,602-16,461 TWD.
+CALCULATION_STATUS = VERIFIED; ASSUMPTION_STATUS = ANALYST_ASSUMPTION. Mechanically verified; valuation multiple is an analyst assumption.
+Earnings: Derived from sourced inputs. Multiple: Analyst-assumed valuation multiple.
+Scenarios: Bear 7,532 (-22%); Bull 19,392 (+102%)
+Scenario multiples are analyst assumptions unless the scenario names an external source; no scenario is a verified valuation input.
+Scenario multiple basis: Bear: Analyst-assumed valuation multiple; Base: Analyst-assumed valuation multiple; Bull: Analyst-assumed valuation multiple.
+EV/EBITDA unavailable. ev_multiple: data unavailable - the model selected no EV/EBITDA multiple.</p>
+</div></section><section id="s5"><h2>Debate Summary</h2><div id="s5-1"><h3>Strongest bull case</h3>
+<p>The strongest bull case is a valuation-plus-catalyst trade, not an earnings-edge trade: the controlling close is NT$9,600, which is 28.0x FY2027E diluted EPS of NT$342.9 on the verified model , roughly the historical cycle-trough reference cited by JPM . The operating driver is the 4Q26 ramp: management’s unchanged 4Q26 revenue guidance of NT$6.6–6.8bn and gross margin of 67–68%  requires November and December to average about NT$2.34bn after October’s NT$2.03bn , so a November/December confirmation would remove the delivery risk that has driven the 50% three-month drawdown . The difference from market expectations is that the stock’s 50% three-month drawdown and 36.7% discount to the 50-SMA are consistent with investors pricing a 4Q26 miss , while management has kept 4Q26 revenue guidance at NT$6.6–6.8bn and gross margin at 67–68% . If that confirmation occurs, the model’s base scenario of 36x FY2027E EPS 342.9 produces NT$12,345, +29% from the controlling NT$9,600 . The causal chain is: unchanged guidance plus visible monthly revenue -&gt; 4Q26 delivery risk falls -&gt; the market can re-rate from 28.0x toward 36x -&gt; base fair value NT$12,345 and +29% share-price potential over the decision horizon . No usable incremental news or sentiment evidence.</p>
+<h3>Strongest bear case</h3>
+<p>The strongest bear case is that the 4Q26 step is still a forecast, not an observed run-rate: October revenue of NT$2.03bn is only about 30% of the NT$6.7bn 4Q26 guidance midpoint , leaving November and December to average about NT$2.34bn . A miss would hit the FY2027 EPS base of NT$342.9 that the 28.0x multiple is applied to . The difference from market expectations is that consensus still carries FY2027 revenue of NT$30.662bn and the model carries NT$31.0bn , so a 4Q26 miss would cut the EPS base rather than merely validate an already-cut forecast . The technical tape confirms that the market has not repaired: the controlling close of NT$9,600 is below the 50-SMA of NT$15,165.80 and the 200-SMA of NT$14,143.74 , the five-session rebound of +22.1% has come on lower volume than the decline’s heaviest sessions , and ATR at 10.7% of price makes the path gap-prone . The causal chain is: a November/December shortfall -&gt; 4Q26 revenue and gross margin miss -&gt; FY2027 estimates and the 28.0x multiple de-rate -&gt; the model’s bear scenario of NT$7,532, -22% from NT$9,600, becomes the relevant reference . The model’s own bear uses 26x and lower EPS, so the downside is not just a small multiple wobble .</p>
+<h3>PM resolution</h3>
+<p>Rating Hold; existing holders Hold; new investors Wait.</p>
+<p><em>Section shortened for length. Further detail is in <code>appendix.md</code>.</em></p>
+</div></section><section id="s6"><h2>Technical Summary</h2><div id="s6-1"><p><strong>Trend</strong></p>
+<ul>
+<li>The 1m/3m/6m rows are one trend at three horizons and should not be counted as independent.</li>
+</ul>
+<p><strong>Momentum</strong></p>
+<ul>
+<li><strong>Relative momentum (TWSE Index, completed session 2026-11-27 — same session as the controlling close; beta 1.43, 252 common returns, R² 0.43):</strong></li>
+</ul>
+<p><strong>Volatility</strong></p>
+<ul>
+<li>This is a high-volatility, deeply damaged chart with an early and unconfirmed bid.</li>
+</ul>
+<p><strong>Relative momentum</strong></p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Window</th>
+<th style="text-align:right">Stock</th>
+<th style="text-align:right">Benchmark</th>
+<th style="text-align:right">Raw excess</th>
+<th style="text-align:right">Beta</th>
+<th style="text-align:right">Beta-adjusted excess</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>5 sessions</td>
+<td style="text-align:right">+22.14%</td>
+<td style="text-align:right">+9.09%</td>
+<td style="text-align:right">+13.05pp</td>
+<td style="text-align:right">1.43</td>
+<td style="text-align:right">+9.10pp</td>
+</tr>
+<tr>
+<td>1 month</td>
+<td style="text-align:right">-40.06%</td>
+<td style="text-align:right">-14.73%</td>
+<td style="text-align:right">-25.33pp</td>
+<td style="text-align:right">1.43</td>
+<td style="text-align:right">-18.93pp</td>
+</tr>
+<tr>
+<td>3 months</td>
+<td style="text-align:right">-37.28%</td>
+<td style="text-align:right">-14.50%</td>
+<td style="text-align:right">-22.77pp</td>
+<td style="text-align:right">1.43</td>
+<td style="text-align:right">-16.47pp</td>
+</tr>
+<tr>
+<td>6 months</td>
+<td style="text-align:right">-42.07%</td>
+<td style="text-align:right">-11.18%</td>
+<td style="text-align:right">-30.89pp</td>
+<td style="text-align:right">1.43</td>
+<td style="text-align:right">-26.03pp</td>
+</tr>
+</tbody>
+</table></div>
+<p>Benchmark: TWSE Index. Price returns, split-adjusted; no dividends or FX conversion.</p>
+<p><strong>Primary support and resistance</strong></p>
+<ul>
+<li>7,295–7,860: Major support</li>
+<li>8,730–9,140: Retest support</li>
+<li>9,600–9,655: Pivot</li>
+</ul>
+<p><strong>Confirmation and deterioration</strong></p>
+<ul>
+<li><strong>Invalidation:</strong> a close below 8,730 would say the 22% bounce failed and refocus 7,295–7,860.</li>
+</ul>
+<h3>Kronos price-path forecast</h3>
+<p>Advisory timing only. Last close 9,600.00 on 2026-11-30; median forecast 9,966.13 at 2026-12-11 (+3.8%); sampled band 7,492.78–11,552.64. This is a model forecast, not a valuation, fair value or price target.</p>
+<p><strong>Candidate turning points</strong> (share of sampled paths; advisory, not calibrated probabilities):</p>
+<div class="table"><table>
+<thead>
+<tr>
+<th>Horizon</th>
+<th>Direction</th>
+<th>Window</th>
+<th>Probability</th>
+<th>Median turn</th>
+<th>Sampled band</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>5d</td>
+<td>peak</td>
+<td>days 4-6</td>
+<td>70%</td>
+<td>10,286.50</td>
+<td>8,457.35–12,178.53</td>
+</tr>
+<tr>
+<td>5d</td>
+<td>trough</td>
+<td>days 4-6</td>
+<td>80%</td>
+<td>8,870.58</td>
+<td>7,495.56–11,022.22</td>
+</tr>
+<tr>
+<td>10d</td>
+<td>peak</td>
+<td>days 8-10</td>
+<td>60%</td>
+<td>10,423.69</td>
+<td>9,365.28–14,359.58</td>
+</tr>
+<tr>
+<td>10d</td>
+<td>trough</td>
+<td>days 8-10</td>
+<td>45%</td>
+<td>9,037.30</td>
+<td>7,584.99–9,927.53</td>
+</tr>
+</tbody>
+</table></div>
+</div></section><section id="s7"><h2>Catalysts and Risks</h2><div id="s7-1"><p><strong>What would revise the forecast</strong>:</p>
+<ul>
+<li>November 2026 monthly revenue comes in at or below NT$2.0bn, forcing a cut to the 4Q26 revenue forecast and to the FY2027 base.
+<ul>
+<li>October 2026 revenue was NT$2.03bn, only about 30% of the NT$6.7bn 4Q26 guidance midpoint, so November and December must average ~NT$2.34bn. (ASPEED Technology Inc Company Presentation 20261113, Brokers view Oct 30 2026 )</li>
+</ul>
+</li>
+<li>The December 2026 BMC price increase is confirmed at ~10% rather than ~20%, cutting FY2027 revenue by roughly NT$0.8bn and fair value by ~NT$365/share.
+<ul>
+<li>JPM, UBS, CLSA and HSBC describe a ~20% price increase across BMC lines while Citi reports ~10% effective 1 December 2026. (Brokers View Nov 27 2026, Brokers view Oct 30 2026 )</li>
+</ul>
+</li>
+<li>Company or broker evidence places 2027 AST2700 units near 8mn instead of the 10mn+ carried in the model, cutting operating profit by ~NT$0.92bn and EPS by ~NT$18.00.
+<ul>
+<li>The FY2026-FY2027 revenue bridge carries +NT$6.5bn from the AST2700 ramp and ~50% ASP uplift on a 10mn+ unit path, while JPM's own model carries 8.3mn units. (Brokers View Nov 27 2026)</li>
+</ul>
+</li>
+</ul>
+<p><strong>What would trigger a rating review</strong>:</p>
+<ul>
+<li>4Q26 gross margin prints below 66% against the guided 67-68%, requiring a review of both the rating and the ~69% FY2027 gross-margin assumption.
+<ul>
+<li>Management reiterated 4Q26 gross margin guidance of 67-68%, unchanged since before the Q3 print. (Brokers View Nov 27 2026, Brokers view Oct 30 2026 )</li>
+<li>Q3 FY2026 gross margin was 69.48% versus guidance of 67-68%. (ASPEED Technology Inc Quarterly Consolidated 20261111)</li>
+</ul>
+</li>
+<li>A completed daily close below 8,730 ends the stabilization stance and refocuses the 7,295-7,860 low, requiring review of the Hold.
+<ul>
+<li>The 11/19 close and the 11/23-11/25 closes formed a retest shelf at 8,730-9,140 above the 7,295 intraday low and 7,860 close of 11/20. (1-month excess return vs benchmark (negative))</li>
+</ul>
+</li>
+<li>A completed daily close holding above the 10-EMA of 9,654.84 with the 8,730-9,140 shelf intact would justify a first partial position and a review toward a less defensive stance.
+<ul>
+<li>The 2026-11-27 close of 9,600 sat just below the 10-EMA of 9,654.84 after a +22.1% five-session rebound on volume below the decline's heaviest sessions. (kronos forecast close)</li>
+</ul>
+</li>
+</ul>
+<p><strong>Downgrade applicability</strong>: APPLICABLE</p>
+<p><em>Section shortened for length. Further detail is in <code>appendix.md</code>.</em></p>
+</div></section><section id="s8"><h2>Portfolio Manager Decision</h2><div id="s8-1"><p><strong>Rating</strong>: Hold</p>
+<p><strong>Actions</strong></p>
+<ul>
+<li>New investor: Wait</li>
+<li>Existing holder: Hold</li>
+</ul>
+<p><strong>Core rationale</strong>: Three points control the call. First, valuation is the whole case and it is the weakest form of thesis: at the controlling close of 9,600 the stock is 28.0x FY2027E EPS of 342.9 and 20.9x FY2028E EPS of 459.3 against FY2027 revenue growth of +64.9%, operating-profit growth of +75.1%, incremental operating margin of +61.0% and an EBITDA margin of 57.8% — genuinely cheap versus growth, but FY2027 revenue is only +1.1% versus consensus and FY2028 net profit 1.9% below it, so the upside is a re-rating from 28.0x toward the 36x the bull needs, not a differentiated estimate. The Modelled band of 9,602-16,461 is a 28x-48x multiple band: its low end only restates today's multiple and is not a floor, so downside must come from EPS plus multiple together (about 26x on ~NT$290 bear EPS is ~7,540, -21.5%). Second, the catalyst is real, imminent and binary but removes a delivery discount rather than an earnings risk: management has held 4Q26 revenue at NT$6.6-6.8bn and gross margin at 67-68% unchanged, and October's NT$2.03bn is only ~30% of the midpoint, so November and December must average ~NT$2.34bn (+15% MoM each) — yet in Q3 revenue beat the top of guidance by 11.3% while diluted EPS missed consensus by 5-7% because opex ran 208bp high on R&amp;D and cash-settled share units, the second consecutive quarter a revenue beat was absorbed by cost.</p>
+<p><strong>Evidence to upgrade</strong>:</p>
+<ul>
+<li>November 2026 monthly revenue at or above NT$2.2bn, the first half of the ~NT$2.34bn monthly average implied by the guided 4Q26 range of NT$6.6-6.8bn (company guidance).</li>
+<li>December 2026 monthly revenue at or above NT$2.4bn, completing the 4Q26 arithmetic.</li>
+</ul>
+<p><strong>Evidence to downgrade</strong>:</p>
+<ul>
+<li>November or December 2026 monthly revenue at or below NT$2.0bn, versus the ~NT$2.34bn monthly average required by the guided 4Q26 range.</li>
+<li>4Q26 gross margin below 66% against the guided 67-68%, indicating price/cost erosion rather than supply timing.</li>
+</ul>
+<p><em>Further detail is in <code>appendix.md</code>.</em></p>
+<p><strong>Fair value</strong>: 9,602–16,461 (base base not stated)
+<strong>Time horizon</strong>: 3-6 months (to end-May 2027)</p>
+</div></section>
+</main>
+<footer class="credit">TradingAgents powered by AI Research</footer>
+</div>
+<a class="to-top" href="#top">Top</a>
+</body>
+</html>

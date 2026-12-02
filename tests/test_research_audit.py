@@ -758,3 +758,35 @@ def test_a_grounding_warning_is_rendered_but_not_counted_as_a_failed_figure():
     )
     assert "no evidence-class tag" in text
     assert "Failed: 0" in text
+
+def test_a_flow_through_definition_is_not_a_failed_figure():
+    """A 45% bridge flow-through is a definition note, not a misquoted figure.
+
+    The 2383.TW audit reported five correct "45% flow-through" sentences as
+    marked figures that did not match the model, because the new definition
+    finding was not excluded from the figure failures.
+    """
+    findings = [
+        audit.Finding(
+            "Fundamentals Analyst",
+            45.0,
+            "volume revenue x 45% incremental gross margin is defensible",
+            kind="definition",
+            expected=(
+                "this is a bridge-line flow-through, not the total incremental "
+                "operating margin"
+            ),
+        )
+    ]
+    text = audit.render(
+        findings,
+        stats={
+            "marked": 10,
+            "references": 0,
+            "skipped": 0,
+            "sections": {"Fundamentals Analyst": 10},
+        },
+    )
+    assert "do not match the verified model" not in text
+    assert "Failed: 0" in text
+    assert "bridge-line flow-through" in text

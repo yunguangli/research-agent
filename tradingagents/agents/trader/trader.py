@@ -6,12 +6,14 @@ from langchain_core.messages import AIMessage
 
 from tradingagents.agents.context import (
     analyst_judgments_block,
+    controlling_price_block,
     get_instrument_context_from_state,
     get_language_instruction,
     get_portfolio_context_from_state,
     model_facts_block,
     research_package_block,
     source_facts_block,
+    technical_evidence_block,
 )
 from tradingagents.agents.schemas import (
     NewInvestorAction,
@@ -28,6 +30,7 @@ from tradingagents.agents.sizing import (
 from tradingagents.agents.structured import (
     NO_EXTERNAL_TOOLS,
     bind_structured,
+    invoke_json_schema,
     invoke_structured,
 )
 
@@ -70,6 +73,10 @@ def create_trader(llm):
                     "condition that would end it. Do not state a position size, a stop "
                     "price or a fundamental rating: the Portfolio Manager owns sizing "
                     "and the rating. "
+                    "If relative-momentum evidence is present, you may use it to frame "
+                    "entry or confirmation conditions, but the stance's direction comes "
+                    "from the plan and the absolute chart. Name the benchmark and window; "
+                    "a relative rank is not a rating. "
                     + grounding
                     + ("" if portfolio_context.strip() else
                        "No portfolio context was supplied: speak about the chart, not "
@@ -87,6 +94,8 @@ def create_trader(llm):
                     f"{model_facts_block(state)}\n\n"
                     f"{report_section}"
                     f"{model_block}\n"
+                    f"{technical_evidence_block(state)}"
+                    f"{controlling_price_block(state)}\n"
                     f"{portfolio_context}\n\n"
                     f"Proposed Investment Plan:\n{investment_plan}\n\n"
                     "## Output\n\n"
@@ -131,6 +140,14 @@ def create_trader(llm):
                 }],
                 "Trader",
                 status=status,
+            )
+        if proposal is None and structured_llm is not None:
+            # Third attempt: ask for plain JSON and validate it against the same
+            # schema. A model that ignores the tool-call contract may still
+            # answer a direct JSON request. When the provider has no structured
+            # output at all, go straight to the free-text path.
+            proposal = invoke_json_schema(
+                llm, messages, TraderProposal, "Trader", status=status
             )
         if proposal is not None:
             downgraded = (

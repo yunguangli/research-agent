@@ -28,6 +28,7 @@ from tradingagents.agents.context import (
     bridge_arithmetic_block,
     case_availability,
     case_block,
+    controlling_price_block,
     corrections_block,
     evidence_pack,
     fill_placeholders,
@@ -41,6 +42,7 @@ from tradingagents.agents.context import (
 )
 from tradingagents.agents.rating import RATING_REVIEW, parse_rating
 from tradingagents.agents.schemas import (
+    DecisionCompletion,
     DecisionConfidence,
     DecisionTrigger,
     HolderAction,
@@ -259,6 +261,13 @@ EVIDENCE, with `underlying_driver_id` equal to that id, `verified: true`, and
 basis is controlled by a fundamental or event category, never by "technical"; if the
 technical leg is weak, use decision_basis "fundamental" and say the technical view is
 an advisory overlay rather than failing the whole basis.
+
+Relative-momentum items (`tech_excess_return_*`, `tech_beta_adjusted_excess_*`)
+are advisory timing/context, not valuation. Cite the benchmark and window printed
+in the item. Do not use a live or intraday reading when the controlling price is a
+prior completed close. Beta-adjusted excess is a heuristic, not a probability and
+not a regression alpha. Do not let it change the rating, fair value, target or
+decision basis.
 
 If the valuation packet says P/E is SUPPRESSED, the rating must not rely on a multiple:
 do not state a P/E, market cap, EPS-derived value, price target or fair-value range, and
@@ -604,7 +613,12 @@ def _fill(state: dict, ticker: str, analysis_date: str) -> str:
     from tradingagents.research import packets
 
     caps = _PROMPT_CAPS
+    pe_suppressed = packets.pe_explicitly_suppressed(state)
     package = _clip(str(state.get("research_package") or "").strip(), caps["package"])
+    if pe_suppressed:
+        # EPS and per-share clauses are not decision evidence while the P/E is
+        # suppressed; the technical packet's price would otherwise rebuild it.
+        package = packets.strip_per_share_values(package)
     debate = state.get("investment_debate_state") or {}
     risk = state.get("risk_debate_state") or {}
     portfolio_text = _clip(str(state.get("portfolio_context") or ""), caps["portfolio"])
@@ -625,7 +639,12 @@ def _fill(state: dict, ticker: str, analysis_date: str) -> str:
         "analysis_date": analysis_date or "null",
         "evidence_pack_or_null": evidence_pack(ticker, analysis_date),
         "fundamental_analysis_or_null": _clip(
-            fundamentals_with_repair_notice(state), caps["fundamentals"]
+            packets.strip_suppressed_valuation(
+                fundamentals_with_repair_notice(state)
+            )
+            if pe_suppressed
+            else fundamentals_with_repair_notice(state),
+            caps["fundamentals"],
         ),
         # The package plus the marker rule: without it the synthesizer's quotes
         # of model figures arrive unmarked and the number audit cannot see them.
@@ -724,6 +743,15 @@ def _model_band_source_id(state: dict, method: str = "pe") -> str:
 
 def _valuation_sources(state: dict) -> str:
     """The only controlling sources a published bound may cite."""
+    from tradingagents.research import packets
+
+    if packets.pe_explicitly_suppressed(state):
+        return (
+            "P/E is suppressed in this run. No P/E band, market cap, EPS-derived "
+            "value, price target or fair-value range is available. Set "
+            "valuation_status to unavailable, leave the fair-value fields empty, "
+            "and use only the EV/EBITDA cross-check printed in the valuation packet."
+        )
     low = state.get("research_fair_value_low")
     high = state.get("research_fair_value_high")
     version = state.get("active_model_version") or "v1"
@@ -755,6 +783,8 @@ def _valuation_sources(state: dict) -> str:
 _SCENARIO_LINE = re.compile(r"(?m)^(Scenarios[^:]*:)\s*(.+)$")
 _SCENARIO_ENTRY = re.compile(r"([A-Za-z][A-Za-z ]*?)\s+([\d,]+)\s*\(([+-]?[\d.]+)%\)")
 _PRICE_IN_TEXT = re.compile(r"\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d{4,}(?:\.\d+)?\b")
+# A number followed by "share(s)" or "print" is a volume, not a trigger price.
+_VOLUME_SUFFIX = re.compile(r"^\s*-?\s*(?:shares?|print)\b", re.IGNORECASE)
 
 
 def _scenario_entries(line: str) -> list[str]:
@@ -882,7 +912,15 @@ def _technical_trigger_gate(decision) -> str:
     text = str(decision.entry_condition or "")
     if not base or base <= 0 or not text:
         return ""
-    prices = [float(value.replace(",", "")) for value in _PRICE_IN_TEXT.findall(text)]
+    prices: list[float] = []
+    for match in _PRICE_IN_TEXT.finditer(text):
+        trailing = text[match.end():match.end() + 16]
+        if _VOLUME_SUFFIX.match(trailing):
+            continue
+        try:
+            prices.append(float(match.group(0).replace(",", "")))
+        except ValueError:
+            continue
     if not prices:
         return ""
     trigger = max(prices)
@@ -1062,10 +1100,15 @@ def _invalidated_decision(state: dict, violations: list[str]) -> dict:
     A sentence scrub would leave the rest of a decision built on a suppressed
     method. The deterministic Not Rated decision replaces it instead.
     """
-    text = _provisional_decision(state) + (
+    detail = "; ".join(violations)
+    text = _provisional_decision(
+        state,
+        reason=f"the decision reconstructed a suppressed P/E: {detail}",
+        decision_failed=True,
+    ) + (
         "\n\n**Decision invalidated**: the Portfolio Manager reconstructed the "
         "suppressed P/E after one retry ("
-        + "; ".join(violations)
+        + detail
         + "). No controlling rating is published for this run."
     )
     return {
@@ -1091,22 +1134,71 @@ def _invalidated_decision(state: dict, violations: list[str]) -> dict:
     }
 
 
-def _provisional_decision(state: dict) -> str:
+def _failure_reason(state: dict) -> str:
+    """The recorded failure, never the positive provenance description."""
+    for key in ("overall_model_reasons", "publication_reasons"):
+        value = state.get(key)
+        if isinstance(value, list) and value:
+            return "; ".join(str(item) for item in value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    try:
+        audit = json.loads(str(state.get("decision_audit_result") or "{}"))
+    except ValueError:
+        audit = {}
+    reasons = audit.get("failure_reasons") if isinstance(audit, dict) else None
+    if reasons:
+        return "; ".join(str(item) for item in reasons)
+    try:
+        verification = json.loads(str(state.get("verification_checks") or "{}"))
+    except ValueError:
+        verification = {}
+    checks = verification.get("checks") if isinstance(verification, dict) else None
+    failed = [
+        str(check.get("name") or "VERIFICATION")
+        for check in (checks or [])
+        if isinstance(check, dict) and str(check.get("outcome") or "").upper() == "FAIL"
+    ]
+    if failed:
+        return "verification failed: " + ", ".join(failed)
+    return ""
+
+
+def _provisional_decision(state: dict, *, reason: str = "", decision_failed: bool = False) -> str:
     """The deterministic Not Rated decision an unverified model requires."""
-    reason = str(state.get("spec_compatibility_reason") or "").strip()
+    if not reason:
+        compatibility = str(state.get("spec_compatibility") or "").strip().lower()
+        if compatibility in {"incompatible", "unavailable", "unknown"}:
+            reason = str(state.get("spec_compatibility_reason") or "").strip()
+        else:
+            reason = _failure_reason(state)
     horizon = str(state.get("decision_horizon") or "").strip() or "not provided"
     why = f" ({reason})" if reason else ""
+    pending = "decision verification" if decision_failed else "model verification"
+    opening = (
+        f"The decision check did not pass{why}, so no model-based rating, price "
+        "target or fair value is published."
+        if decision_failed
+        else f"The deterministic model did not verify{why}, so no model-based rating, price "
+        "target or fair value is published."
+    )
+    thesis = (
+        "The usable evidence is reported results, company guidance, verified consensus "
+        "and verified technical data. Model figures that did not pass the decision "
+        "check are non-controlling."
+        if decision_failed
+        else "The usable evidence is reported results, company guidance, verified "
+        "consensus, verified technical data and qualitative risks. Unverified model "
+        "forecasts and manual analyst valuation are non-controlling."
+    )
     return "\n".join([
         "**Rating**: Not Rated",
         "",
         "**Executive Summary**: Overall status: Not Rated. Decision status: Provisional. "
-        f"The deterministic model did not verify{why}, so no model-based rating, price "
-        "target or fair value is published. New investor: do not initiate pending model "
-        "verification. Existing holder: review exposure pending model verification.",
+        f"{opening} New investor: do not initiate pending {pending}. "
+        f"Existing holder: review exposure pending {pending}.",
         "",
-        "**Investment Thesis**: The usable evidence is reported results, company guidance, "
-        "verified consensus, verified technical data and qualitative risks. Unverified "
-        "model forecasts and manual analyst valuation are non-controlling.",
+        f"**Investment Thesis**: {thesis}",
         "",
         "**Price Target**: not provided",
         "",
@@ -1122,8 +1214,8 @@ def _provisional_decision(state: dict) -> str:
         "| Valuation | not provided |",
         "| Earnings revision | not provided |",
         "| Technical timing | not provided |",
-        "| New investor | Do not initiate pending model verification |",
-        "| Existing holder | Review exposure pending model verification |",
+        f"| New investor | Do not initiate pending {pending} |",
+        f"| Existing holder | Review exposure pending {pending} |",
         "| Position size | not provided |",
         "| Confidence | Low |",
         "",
@@ -1131,10 +1223,73 @@ def _provisional_decision(state: dict) -> str:
     ])
 
 
+def _scrub_decision(decision, state: dict):
+    """Remove a suppressed P/E reference from every rendered decision field."""
+    from tradingagents.research import packets
+
+    if not packets.pe_explicitly_suppressed(state):
+        return decision
+    data = decision.model_dump()
+    for key, value in list(data.items()):
+        if isinstance(value, str):
+            data[key] = packets.strip_suppressed_references(value).strip()
+        elif isinstance(value, list):
+            data[key] = [
+                packets.strip_suppressed_references(item).strip()
+                if isinstance(item, str) else item
+                for item in value
+            ]
+    try:
+        return PortfolioDecision.model_validate(data)
+    except Exception:  # noqa: BLE001 - a scrub that cannot validate is not a repair
+        return None
+
+
+def _accept_clean_decision(decision, state: dict):
+    """Return ``(decision, removed)``: a clean decision, or one scrubbed clean."""
+    from tradingagents.research import packets
+
+    if decision is None or not packets.pe_explicitly_suppressed(state):
+        return decision, []
+    violation = packets.reconstruction_findings(render_pm_decision(decision), state)
+    if not violation:
+        return decision, []
+    scrubbed = _scrub_decision(decision, state)
+    if scrubbed is None or not str(scrubbed.executive_summary or "").strip():
+        return None, violation
+    remaining = packets.reconstruction_findings(render_pm_decision(scrubbed), state)
+    if remaining:
+        return None, remaining
+    return scrubbed, violation
+
+
+RATING_CHANGE_RULE = (
+    "\n\nRATING-CHANGE TRIGGERS. Fill rating_change_triggers with structured "
+    "objects: direction (UPGRADE or DOWNGRADE), metric, comparator, threshold, "
+    "unit, period, rationale and evidence_ids. The metric must be an observable "
+    "input (revenue, operating profit, margin, cash flow, DSO, inventory, a "
+    "technical price level, or a disclosed event). Never use fair value, "
+    "valuation, a target, a band, P/E, a multiple or market capitalisation as "
+    "the metric: those are valuation outputs and cannot trigger a rating change. "
+    "If no input-based trigger is available, set downgrade_applicability to "
+    "NOT_ASSESSED rather than repeating the model's own fair value."
+)
+
+
 ACTION_RETRY = (
     "\n\nACTION FIELDS MISSING: {fields}. The narrative already states these actions, but "
     "the schema fields are empty. Return the full decision again with new_investor_action, "
     "existing_holder_action and technical_timing filled from the narrative."
+)
+
+DECISION_COMPLETION_RETRY = (
+    "\n\nDECISION FIELDS MISSING: {fields}.\n"
+    "Here is the decision you wrote:\n{decision}\n\n"
+    "Return only those fields, taken from the decision above and the research "
+    "plan. Do not restate the report, and do not change the rating, the "
+    "fair-value range or any other field. A trigger needs trigger_type, "
+    "description and evidence; leave a trigger list empty rather than inventing "
+    "one."
 )
 
 
@@ -1157,6 +1312,115 @@ def _missing_actions(decision, text: str) -> list[str]:
     return missing
 
 
+def _missing_decision_fields(decision, state: dict, text: str) -> list[str]:
+    """Structured fields the PM's own narrative and plan already support.
+
+    The list is deliberately limited to fields that can be recovered from the
+    decision or the Research Manager's plan. A field the PM genuinely has no
+    evidence for is left empty; the renderer shows it as not provided.
+    """
+    missing = _missing_actions(decision, text)
+    lower = (text or "").lower()
+    plan = str(state.get("investment_plan") or "").lower()
+
+    def add(field: str) -> None:
+        if field not in missing:
+            missing.append(field)
+
+    if (
+        decision.fair_value_base is None
+        and decision.fair_value_low is not None
+        and decision.fair_value_high is not None
+        and float(decision.fair_value_low) > 0
+        and float(decision.fair_value_high) >= float(decision.fair_value_low)
+    ):
+        add("fair_value_base")
+    if decision.earnings_revision_view is None and re.search(
+        r"rising|falling|accelerat|decelerat|stable|revision", lower
+    ):
+        add("earnings_revision_view")
+    if decision.position_size_constraint is None and re.search(
+        r"position size|capped|atr|beta|liquidity|concentration", lower
+    ):
+        add("position_size_constraint")
+    if not decision.forecast_revision_triggers and "forecast revision triggers" in plan:
+        add("forecast_revision_triggers")
+    if not decision.rating_review_triggers and "rating review triggers" in plan:
+        add("rating_review_triggers")
+    if not decision.thesis_invalidation_triggers and "thesis invalidation" in plan:
+        add("thesis_invalidation_triggers")
+    if not decision.upgrade_evidence and "rating review triggers" in plan:
+        add("upgrade_evidence")
+    if not decision.downgrade_evidence and "thesis invalidation" in plan:
+        add("downgrade_evidence")
+    return missing
+
+
+def _merge_completed_fields(decision, corrected, fields: list[str]):
+    """Copy the requested fields one at a time, keeping the ones that validate.
+
+    A malformed trigger must not discard an action field that did validate, and
+    a retry may never change the rating or the fair-value range: each field is
+    applied only if the whole decision still validates with it.
+    """
+    if corrected is None:
+        logger.warning("Portfolio Manager: completion retry returned nothing")
+        return decision
+    corrected_data = corrected.model_dump()
+    data = decision.model_dump()
+    for field in fields:
+        value = corrected_data.get(field)
+        if value in (None, "", []):
+            continue
+        try:
+            merged = PortfolioDecision.model_validate({**data, field: value})
+        except Exception as exc:  # noqa: BLE001 - a bad field keeps the original
+            logger.warning(
+                "Portfolio Manager: completion field %s rejected (%s)",
+                field,
+                str(exc).replace("\n", " ")[:160],
+            )
+            continue
+        decision = merged
+        data = merged.model_dump()
+    return decision
+
+
+def _complete_fair_value_base(decision) -> list[str]:
+    """Set the central fair value to the band midpoint when it is missing.
+
+    The base also carries the band's source id, so the report does not claim a
+    base exists while printing it as "not provided": a base inside the band came
+    from that band.
+    """
+    notes: list[str] = []
+    low = decision.fair_value_low
+    high = decision.fair_value_high
+    band_valid = (
+        low is not None
+        and high is not None
+        and float(low) > 0
+        and float(high) >= float(low)
+    )
+    base = decision.fair_value_base
+    if band_valid and (base is None or not float(low) <= float(base) <= float(high)):
+        decision.fair_value_base = (float(low) + float(high)) / 2
+        base = decision.fair_value_base
+        notes.append("base fair value set to the band midpoint")
+    if (
+        decision.controlling_base_source_id is None
+        and base is not None
+        and band_valid
+        and float(low) <= float(base) <= float(high)
+    ):
+        low_source = decision.controlling_low_source_id
+        high_source = decision.controlling_high_source_id
+        if low_source and low_source == high_source:
+            decision.controlling_base_source_id = low_source
+            notes.append("base fair-value source taken from the band")
+    return notes
+
+
 def _action_from_decision(decision) -> str:
     """The transaction action the audit checks, from the typed holder/new fields."""
     if decision.existing_holder_action == HolderAction.EXIT:
@@ -1174,26 +1438,137 @@ def _action_from_decision(decision) -> str:
     return "HOLD"
 
 
+def _rating_change_text(trigger) -> str:
+    """One rating-change trigger as a readable condition."""
+    threshold = getattr(trigger, "threshold", None)
+    if threshold is None:
+        return ""
+    try:
+        threshold_text = f"{float(threshold):g}"
+    except (TypeError, ValueError):
+        threshold_text = str(threshold)
+    text = " ".join(
+        part for part in (
+            str(getattr(trigger, "metric", "") or "").strip(),
+            str(getattr(trigger, "comparator", "") or "").strip(),
+            threshold_text + str(getattr(trigger, "unit", "") or "").strip(),
+        ) if part
+    )
+    period = str(getattr(trigger, "period", "") or "").strip()
+    return f"{text} ({period})" if period and text else text
+
+
+_SIZING_DISCLAIMER = re.compile(
+    r"position size|portfolio weight|cost basis|mandate|risk tolerance", re.IGNORECASE
+)
+
+
+def _move_sizing_disclaimers(decision) -> None:
+    """Keep a sizing disclaimer out of the evidence-to-downgrade fields.
+
+    The PM sometimes writes "no position size can be determined without a
+    mandate" into downgrade evidence. That is a sizing limitation, not evidence
+    that would lower the rating; publishing it under the wrong field reads as a
+    missing downgrade case.
+    """
+    for field in ("downgrade_evidence", "evidence_to_downgrade"):
+        items = getattr(decision, field, None)
+        if not items:
+            continue
+        moved = [item for item in items if _SIZING_DISCLAIMER.search(str(item))]
+        if not moved:
+            continue
+        setattr(decision, field, [item for item in items if item not in moved])
+        if not str(getattr(decision, "position_size_constraint", "") or "").strip():
+            decision.position_size_constraint = "; ".join(str(item) for item in moved)
+
+
+def _audit_conditions(decision, state: dict) -> dict:
+    """The audit's conditions, taken from the decision's own structured fields.
+
+    The PM used to have to repeat its confirmation and invalidation conditions
+    inside ``decision_audit``. That made one omission look like a failed model.
+    The structured decision already carries them; use those first.
+    """
+    horizon = (
+        str(getattr(decision, "time_horizon", "") or "").strip()
+        or str(state.get("decision_horizon") or "").strip()
+    )
+    confirmations: list[str] = []
+    invalidations: list[str] = [
+        str(item).strip()
+        for item in (getattr(decision, "thesis_invalidation", None) or [])
+        if str(item).strip()
+    ]
+    for trigger in getattr(decision, "rating_review_triggers", None) or []:
+        text = str(getattr(trigger, "description", "") or "").strip()
+        if text:
+            confirmations.append(text)
+    for trigger in getattr(decision, "thesis_invalidation_triggers", None) or []:
+        text = str(getattr(trigger, "description", "") or "").strip()
+        if text:
+            invalidations.append(text)
+    for trigger in getattr(decision, "rating_change_triggers", None) or []:
+        text = _rating_change_text(trigger)
+        if not text:
+            continue
+        if str(getattr(trigger, "direction", "") or "") == "UPGRADE":
+            confirmations.append(text)
+        elif str(getattr(trigger, "direction", "") or "") == "DOWNGRADE":
+            invalidations.append(text)
+    conditions: dict = {}
+    if horizon:
+        conditions["horizon"] = horizon
+    if confirmations:
+        conditions["confirmation_conditions"] = confirmations
+    if invalidations:
+        conditions["invalidation_conditions"] = invalidations
+    return conditions
+
+
 def _normalize_actions(decision) -> list[str]:
-    """Keep the published actions consistent with the rating; return what changed."""
+    """Keep the published actions consistent with the rating; return what changed.
+
+    A rating without an action is not a decision a reader can act on. When the
+    PM leaves the action fields empty, derive the canonical action from the
+    rating and record the derivation in the action note. This is deterministic,
+    universal and never changes the rating itself.
+    """
     notes: list[str] = []
     rating = decision.rating.value
     if rating in {"Sell", "Underweight"}:
-        if decision.new_investor_action not in (None, NewInvestorAction.AVOID):
+        if decision.new_investor_action is None:
+            decision.new_investor_action = NewInvestorAction.AVOID
+            notes.append("new-investor action derived as Avoid from the rating")
+        elif decision.new_investor_action != NewInvestorAction.AVOID:
             decision.new_investor_action = NewInvestorAction.AVOID
             notes.append("new-investor action set to Avoid for a Sell/Underweight")
-        if decision.existing_holder_action not in (
-            None, HolderAction.REDUCE, HolderAction.EXIT
-        ):
+        if decision.existing_holder_action is None:
+            decision.existing_holder_action = HolderAction.REDUCE
+            notes.append("existing-holder action derived as Reduce from the rating")
+        elif decision.existing_holder_action not in (HolderAction.REDUCE, HolderAction.EXIT):
             decision.existing_holder_action = HolderAction.REDUCE
             notes.append("existing-holder action set to Reduce for a Sell/Underweight")
     elif rating in {"Buy", "Overweight"}:
-        if decision.new_investor_action not in (None, NewInvestorAction.INITIATE):
+        if decision.new_investor_action is None:
+            decision.new_investor_action = NewInvestorAction.INITIATE
+            notes.append("new-investor action derived as Initiate from the rating")
+        elif decision.new_investor_action != NewInvestorAction.INITIATE:
             decision.new_investor_action = NewInvestorAction.INITIATE
             notes.append("new-investor action set to Initiate for a Buy/Overweight")
-    elif rating == "Hold" and decision.new_investor_action == NewInvestorAction.AVOID:
-        decision.new_investor_action = NewInvestorAction.WAIT
-        notes.append("new-investor action set to Wait for a Hold")
+        if decision.existing_holder_action is None:
+            decision.existing_holder_action = HolderAction.ADD
+            notes.append("existing-holder action derived as Add from the rating")
+    elif rating == "Hold":
+        if decision.new_investor_action is None:
+            decision.new_investor_action = NewInvestorAction.WAIT
+            notes.append("new-investor action derived as Wait from the rating")
+        elif decision.new_investor_action == NewInvestorAction.AVOID:
+            decision.new_investor_action = NewInvestorAction.WAIT
+            notes.append("new-investor action set to Wait for a Hold")
+        if decision.existing_holder_action is None:
+            decision.existing_holder_action = HolderAction.HOLD
+            notes.append("existing-holder action derived as Hold from the rating")
     return notes
 
 
@@ -1225,6 +1600,11 @@ def _align_rating_with_holder_action(decision) -> list[str]:
 def create_portfolio_manager(llm):
     structured_llm = bind_structured(llm, PortfolioDecision, "Portfolio Manager")
     minimal_llm = bind_structured(llm, PortfolioDecisionMinimal, "Portfolio Manager (minimal)")
+    # The completion retry asks only for the empty fields: a full-decision
+    # re-emission competes with the narrative for the output budget.
+    completion_llm = bind_structured(
+        llm, DecisionCompletion, "Portfolio Manager (completion)"
+    )
 
     def portfolio_manager_node(state) -> dict:
         ticker = str(state.get("company_of_interest") or "").strip()
@@ -1234,6 +1614,7 @@ def create_portfolio_manager(llm):
         decision_basis = ""
         technical_overlay = ""
         trigger_findings: list[str] = []
+        rating_change_note = ""
 
         if str(state.get("model_status") or "").upper() == "UNVERIFIED" and not _valid_non_model_basis(state):
             # No verified valuation and no audited non-model basis: the decision
@@ -1248,6 +1629,8 @@ def create_portfolio_manager(llm):
 
         prompt = (
             _fill(state, ticker, analysis_date)
+            + controlling_price_block(state)
+            + RATING_CHANGE_RULE
             + corrections_block(state)
             + bridge_arithmetic_block(state)
             + resolved_status_block(state)
@@ -1301,13 +1684,54 @@ def create_portfolio_manager(llm):
                 status = minimal_status or status
 
         if decision is not None:
-            from tradingagents.research import packets
+            from tradingagents.research import packets, triggers as triggers_module
 
-            if packets.pe_suppressed(state):
-                violation = packets.reconstruction_findings(
-                    f"{decision.executive_summary} {decision.investment_thesis}", state
+            _move_sizing_disclaimers(decision)
+            kept_triggers, rejected_triggers = triggers_module.clean_rating_change_triggers(
+                decision.rating_change_triggers
+            )
+            if rejected_triggers:
+                decision.rating_change_triggers = kept_triggers
+                rating_change_note += (
+                    "\n\n**Rating-change triggers**: dropped "
+                    + "; ".join(
+                        str(getattr(trigger, "metric", "a valuation output"))
+                        for trigger in rejected_triggers
+                    )
+                    + ". A valuation output is not evidence to change the rating."
                 )
-                if violation:
+            if decision.evidence_to_downgrade:
+                kept_evidence = [
+                    item for item in decision.evidence_to_downgrade
+                    if not triggers_module.is_valuation_output(str(item))
+                ]
+                if len(kept_evidence) != len(decision.evidence_to_downgrade):
+                    decision.evidence_to_downgrade = kept_evidence
+                    rating_change_note += (
+                        "\n\n**Downside evidence**: a valuation output was removed; "
+                        "a fair value, band or target cannot be the trigger for a downgrade."
+                    )
+            if (
+                decision.downgrade_applicability == "APPLICABLE"
+                and not decision.rating_change_triggers
+                and not decision.evidence_to_downgrade
+            ):
+                decision.downgrade_applicability = "NOT_ASSESSED"
+                rating_change_note += (
+                    "\n\n**Downgrade applicability**: not assessed — no structured "
+                    "input-based downgrade trigger was supplied."
+                )
+
+            if packets.pe_explicitly_suppressed(state):
+                cleaned, violation = _accept_clean_decision(decision, state)
+                if cleaned is not None:
+                    decision = cleaned
+                    if violation:
+                        rating_change_note += (
+                            "\n\n**Suppressed valuation**: a P/E reference was removed "
+                            "from the decision because the P/E is suppressed in this run."
+                        )
+                else:
                     logger.info("Portfolio Manager: P/E reconstruction retry (%s)", violation)
                     retry_status = {}
                     retried = invoke_structured(
@@ -1322,17 +1746,17 @@ def create_portfolio_manager(llm):
                         "Portfolio Manager",
                         status=retry_status,
                     )
-                    if retried is not None:
-                        violation = packets.reconstruction_findings(
-                            f"{retried.executive_summary} {retried.investment_thesis}",
-                            state,
-                        )
-                        if not violation:
-                            decision = retried
-                        else:
-                            return _invalidated_decision(state, violation)
-                    else:
+                    if retried is None:
                         return _invalidated_decision(state, violation)
+                    cleaned, remaining = _accept_clean_decision(retried, state)
+                    if cleaned is None:
+                        return _invalidated_decision(state, remaining or violation)
+                    decision = cleaned
+                    if remaining:
+                        rating_change_note += (
+                            "\n\n**Suppressed valuation**: a P/E reference was removed "
+                            "from the decision because the P/E is suppressed in this run."
+                        )
 
         if decision is not None:
             action_status = "controlling"
@@ -1393,29 +1817,51 @@ def create_portfolio_manager(llm):
                         "confirmed by the verified evidence (" + "; ".join(mismatches)
                         + "); the technical overlay is advisory."
                     )
-            missing_actions = _missing_actions(
-                decision, f"{decision.executive_summary} {decision.investment_thesis}"
-            )
-            if missing_actions:
+            decision_text = f"{decision.executive_summary} {decision.investment_thesis}"
+            missing_fields = _missing_decision_fields(decision, state, decision_text)
+            if missing_fields:
                 logger.info(
-                    "Portfolio Manager: action fields retry (%s)", ", ".join(missing_actions)
+                    "Portfolio Manager: decision fields retry (%s)",
+                    ", ".join(missing_fields),
                 )
                 corrected = invoke_structured(
-                    structured_llm,
-                    prompt + ACTION_RETRY.format(fields=", ".join(missing_actions)),
+                    completion_llm,
+                    prompt
+                    + DECISION_COMPLETION_RETRY.format(
+                        fields=", ".join(missing_fields),
+                        decision=render_pm_decision(decision),
+                    ),
                     "Portfolio Manager",
                     status={},
                 )
-                if corrected is not None and not _missing_actions(
-                    corrected, f"{corrected.executive_summary} {corrected.investment_thesis}"
-                ):
-                    decision = corrected
-                else:
+                if corrected is not None:
+                    decision = _merge_completed_fields(
+                        decision, corrected, missing_fields
+                    )
+                remaining = _missing_decision_fields(
+                    decision,
+                    state,
+                    f"{decision.executive_summary} {decision.investment_thesis}",
+                )
+                if remaining:
                     action_status = "advisory"
                     action_note_from_retry = (
-                        "\n\n**Action note**: the narrative's new-investor, existing-holder or "
-                        "technical actions are advisory, not schema-validated."
+                        "\n\n**Decision completion note**: the structured decision left "
+                        "these fields empty: "
+                        + ", ".join(remaining)
+                        + ". Missing actions or a missing base fair value are derived "
+                        "where the rating and the band support them; triggers and "
+                        "evidence are not invented."
                     )
+            # Complete the structured decision before the audit reads it. The
+            # audit action must match the published rating even when the PM left
+            # the optional action enums empty.
+            pre_action_notes = _complete_fair_value_base(decision)
+            pre_action_notes += _normalize_actions(decision)
+            pre_action_notes += _align_rating_with_holder_action(decision)
+            # A holder-action alignment can change the rating (Reduce -> Underweight,
+            # Exit -> Sell); normalize once more so the action enums match it.
+            pre_action_notes += _normalize_actions(decision)
             range_note = ""
             package_update = ""
             artifact_update = ""
@@ -1423,6 +1869,12 @@ def create_portfolio_manager(llm):
 
             action = _action_from_decision(decision)
             audit_input = dict(decision.decision_audit or {})
+            # The decision's own structured triggers are the source of truth; the
+            # free-form audit dict is only a supplement. Without this, one omitted
+            # key made a verified-valuation decision look like a failed model.
+            for key, value in _audit_conditions(decision, state).items():
+                if not audit_input.get(key):
+                    audit_input[key] = value
             # A technical claim the analyst did not verify cannot enter the audit,
             # even when the PM marks it verified.
             verified_tech = _verified_technical_ids(state)
@@ -1463,10 +1915,30 @@ def create_portfolio_manager(llm):
                     status["reason"] = (
                         (status.get("reason") or "") + "; non-valuation decision audit failed"
                     ).strip("; ")
+                documentation_only = (
+                    audit_result.get("documentation_failures")
+                    and not audit_result.get("substantive_failures")
+                    and not audit_result.get("documentation_blocking")
+                )
+                if documentation_only:
+                    audit_note = (
+                        "\n\n**Decision audit**: passed with qualification — "
+                        + "; ".join(audit_result["documentation_failures"])
+                        + ". The decision's structured triggers supply the conditions; "
+                        "the gap is recorded, not hidden."
+                    )
+                else:
+                    audit_note = (
+                        "\n\n**Decision audit**: failed — "
+                        + "; ".join(audit_result["failure_reasons"])
+                        + ". The published action is capped accordingly."
+                    )
+            elif audit_result.get("documentation_failures"):
                 audit_note = (
-                    "\n\n**Decision audit**: failed — "
-                    + "; ".join(audit_result["failure_reasons"])
-                    + ". The published action is capped accordingly."
+                    "\n\n**Decision audit**: passed with qualification — "
+                    + "; ".join(audit_result["documentation_failures"])
+                    + ". The decision's structured triggers supply the conditions; "
+                    "the gap is recorded, not hidden."
                 )
             elif audit_result["needs_non_valuation"]:
                 audit_note = (
@@ -1615,8 +2087,7 @@ def create_portfolio_manager(llm):
                     if str(item).strip()
                 ]
             decision.thesis_invalidation = []
-            action_notes = _normalize_actions(decision)
-            action_notes += _align_rating_with_holder_action(decision)
+            action_notes = pre_action_notes
             action_note = action_note_from_retry
             if action_notes:
                 action_note += "\n\n**Action note**: " + "; ".join(action_notes) + "."
@@ -1660,6 +2131,7 @@ def create_portfolio_manager(llm):
                 + audit_note
                 + technical_note
                 + resolution_note
+                + rating_change_note
             )
             if (
                 str(state.get("eps_status") or "VERIFIED") != "VERIFIED"
@@ -1757,6 +2229,20 @@ def create_portfolio_manager(llm):
                 ],
             }, default=str)
             result["trigger_taxonomy_version"] = decision.trigger_taxonomy_version
+            # The typed actions are the decision's own contract. The executive
+            # summary is generated from these fields, never from the prose, so a
+            # summary cannot tell a reader to initiate when the PM said wait.
+            def _enum(value):
+                return value.value if hasattr(value, "value") else (value or "")
+
+            result["new_investor_action"] = _enum(decision.new_investor_action)
+            result["holder_action"] = _enum(decision.existing_holder_action)
+            result["technical_timing"] = _enum(decision.technical_timing)
+            result["fundamental_view"] = _enum(decision.fundamental_view)
+            result["valuation_view"] = _enum(decision.valuation_view)
+            result["decision_confidence"] = _enum(decision.confidence)
+            result["decision_time_horizon"] = decision.time_horizon or ""
+            result["decision_entry_condition"] = decision.entry_condition or ""
         from tradingagents.research.report import decision_fair_value
 
         low, base, high = decision_fair_value(final_trade_decision)

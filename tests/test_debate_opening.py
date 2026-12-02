@@ -168,7 +168,8 @@ def test_a_review_without_a_rebuttal_triggers_one_focused_retry():
     review = result["investment_debate_state"]["last_review"]
     assert "## Rebuttal or Concession" in review
     assert "conceded; timing only" in review
-    assert len(llm.prompts) == 2
+    # review, missing-rebuttal retry, then the focused case retry
+    assert len(llm.prompts) == 3
 
 
 @pytest.mark.unit
@@ -190,7 +191,8 @@ def test_a_review_missing_the_cases_triggers_a_full_retry():
     debate = result["investment_debate_state"]
     assert "## Strongest Bull Case" in debate["first_review"]
     assert debate["review_missing"] == ""
-    assert len(llm.prompts) == 2
+    # review, missing-section repair, then the focused case retry
+    assert len(llm.prompts) == 3
 
 
 @pytest.mark.unit

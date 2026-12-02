@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from tradingagents.research import status
-from tradingagents.research.sensitivity import Sensitivity, mark_controlling
+from tradingagents.research.sensitivity import (
+    Sensitivity,
+    mark_controlling,
+    mark_controlling_by_share,
+)
 
 
 def _row(row_id: str, impact: float, verified: bool = True) -> Sensitivity:
@@ -92,6 +96,30 @@ def test_all_rows_verified_makes_both_statuses_verified():
 
     assert result["sensitivity_model_status"] == "VERIFIED"
     assert result["controlling_sensitivity_status"] == "VERIFIED"
+
+
+def test_controlling_is_rule_based_not_a_shocked_impact_ranking():
+    """A load-bearing bridge line stays controlling even at zero impact."""
+    load_bearing = _row("load-bearing", 0.0, verified=False)
+    load_bearing.controlling_share = 0.55
+    minor = _row("minor", -900.0)
+    minor.controlling_share = 0.04
+
+    mark_controlling_by_share([minor, load_bearing], top=1, threshold=0.25)
+
+    assert load_bearing.controlling_candidate is True
+    assert minor.controlling_candidate is False
+    assert "55%" in load_bearing.controlling_reason
+
+
+def test_a_synthetic_spec_without_shares_falls_back_to_the_top_n():
+    rows = [_row("largest", -300.0), _row("second", -200.0), _row("third", -100.0)]
+
+    mark_controlling_by_share(rows, top=2)
+
+    assert [row.sensitivity_id for row in rows if row.controlling_candidate] == [
+        "largest", "second"
+    ]
 
 
 def test_failed_rows_are_not_decision_eligible():

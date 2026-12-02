@@ -21,6 +21,7 @@ from tradingagents.agents.context import (
     COMPARATIVE_CLAIM_RULE,
     EVIDENCE_DISCIPLINE,
     case_availability,
+    controlling_price_block,
     evidence_pack,
     fill_placeholders,
     fundamentals_with_repair_notice,
@@ -29,6 +30,7 @@ from tradingagents.agents.context import (
     position_fields,
     report_or_absent,
     source_facts_block,
+    technical_evidence_block,
 )
 from tradingagents.research.cases import (
     CAP_FORECAST_PCT,
@@ -94,7 +96,10 @@ valuation or catalyst impact -> likely share-price effect over the decision hori
 Use fundamental analysis for operating forecasts, financial performance, cash flow,
 balance-sheet strength and fair value. Use technical analysis for timing, trend,
 volatility, multiple risk and execution risk; technical evidence must not directly alter
-the operating forecast or fundamental fair value. Use news and sentiment only when the
+the operating forecast or fundamental fair value.
+Relative-momentum items (`tech_excess_return_*`, `tech_beta_adjusted_excess_*`) are
+cross-sectional timing context, not a fundamental challenge; if they contradict the
+absolute trend, state both and do not use them to change the fair value. Use news and sentiment only when the
 evidence is company-specific or has a clear, material, supported transmission mechanism;
 if none exists, write "No usable incremental news or sentiment evidence." Do not substitute
 unrelated macro, political, prediction-market or generic industry material.
@@ -296,6 +301,18 @@ _SENSITIVITY_LINE = re.compile(
 )
 
 
+CASE_RETRY = r"""Your review omitted the two required case objects. Return ONLY two
+complete JSON lines, one per stance, with no prose and no code fence:
+
+{"stance": "aggressive", "probability": 0.34, "revenue_pct": 2.0, "operating_profit_pct": 3.0, "multiple": 30.0, "momentum": "...", "sentiment": "...", "evidence": ["document_id"]}
+{"stance": "bearish", "probability": 0.34, "revenue_pct": -2.0, "operating_profit_pct": -3.0, "multiple": 22.0, "momentum": "...", "sentiment": "...", "evidence": ["document_id"]}
+
+Use the verified model's base multiple in the `multiple` field. Caps: revenue_pct and
+operating_profit_pct stay within +/-{{cap_pct}}% of the base case; the multiple stays within
++/-{{cap_multiple}}% of the base multiple; probability is between 0 and 1. Use only
+evidence ids already named in the review and model inputs. Do not restate the review."""
+
+
 REPAIR_TEMPLATE = r"""Your review of {{instrument_ticker}} did not supply every required
 section. Here is what you wrote:
 
@@ -493,6 +510,8 @@ def create_adversarial_reviewer(llm):
             + COMPARATIVE_CLAIM_RULE
             + EVIDENCE_DISCIPLINE
             + case_availability(state)
+            + technical_evidence_block(state)
+            + controlling_price_block(state)
             + get_language_instruction()
         )
 
@@ -577,6 +596,35 @@ def create_adversarial_reviewer(llm):
                 "\n\nDecisive disagreement: not established — deterministic sensitivity "
                 "analysis is unavailable for this run."
             )
+        cases = parse_cases(argument) if material else []
+        if first_round and material and not cases:
+            # The review contract requires both quantified cases. A model that
+            # omits them leaves the debate unquantified, so ask once for only the
+            # two JSON lines. The review itself is never rewritten.
+            try:
+                retry = llm.invoke(
+                    prompt
+                    + "\n\nYOUR REVIEW:\n"
+                    + strip_case_json(argument)
+                    + "\n\n"
+                    + fill_placeholders(
+                        CASE_RETRY,
+                        {
+                            "cap_pct": f"{CAP_FORECAST_PCT:g}",
+                            "cap_multiple": f"{CAP_MULTIPLE_PCT:g}",
+                        },
+                    )
+                )
+                retry_cases = parse_cases(str(retry.content))
+            except Exception:  # noqa: BLE001 - a failed retry leaves the case gap visible
+                retry_cases = []
+            if retry_cases:
+                argument = argument.rstrip() + "\n\n" + "\n".join(
+                    json.dumps(case.to_dict(), ensure_ascii=False)
+                    for case in retry_cases
+                )
+                cases = retry_cases
+
         new_debate_state = {
             "history": str(debate.get("history") or "") + "\n" + argument,
             "challenge_history": (challenge + "\n" + argument) if challenge else argument,

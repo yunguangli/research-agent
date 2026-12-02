@@ -39,10 +39,35 @@ _LEASE = re.compile(r"lease liabilities?|リース債務", re.IGNORECASE)
 _MINORITY = re.compile(r"non[- ]controlling interests?|minority interests?|非支配株主持分", re.IGNORECASE)
 _NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
 
+# The financial-centre currencies the product supports by default. Parsing is
+# generic: a 3-letter code with a scale suffix is accepted, so a listing in a
+# smaller market does not need a source change. This set is the documented
+# baseline and the test matrix, not a hard whitelist.
+MAJOR_CURRENCIES = frozenset({
+    "USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD",
+    "HKD", "SGD", "CNY", "TWD", "KRW", "INR", "BRL", "MXN",
+    "ZAR", "SEK", "NOK", "DKK", "PLN", "TRY", "AED", "SAR",
+    "ILS", "THB", "MYR", "IDR", "PHP", "VND",
+})
+
+# Kept for callers that import the old constant.
 KNOWN_UNITS = {
-    "JPY", "JPY_BN", "JPY_M", "JPY_MM", "USD", "USD_BN", "USD_M", "USD_MM",
-    "EUR", "EUR_BN", "EUR_M", "GBP", "GBP_BN", "GBP_M",
-}
+    f"{currency}_{scale}"
+    for currency in MAJOR_CURRENCIES
+    for scale in ("", "_BN", "_M", "_K")
+} | set(MAJOR_CURRENCIES)
+
+_UNIT_RE = re.compile(r"^([A-Z]{2,4})(?:_(BN|MM|M|K))?$")
+_SCALES = {"": 1.0, "K": 1e3, "M": 1e6, "MM": 1e6, "BN": 1e9}
+
+
+def parse_unit(unit: str) -> tuple[str, float | None]:
+    """Parse ``<ISO currency>[_<scale>]``; empty currency means unparseable."""
+    text = str(unit or "").strip().upper().replace(" ", "_")
+    match = _UNIT_RE.fullmatch(text)
+    if not match:
+        return "", None
+    return match.group(1), _SCALES[match.group(2) or ""]
 
 
 @dataclass
@@ -124,21 +149,32 @@ def scan(store, as_of: str | None = None) -> Probe:
 
 
 def _unit_family(unit: str) -> str:
-    return str(unit or "").strip().upper().split("_")[0]
+    return parse_unit(unit)[0]
 
 
 def _unit_ok(source_unit: str, model_unit: str) -> str:
-    source = str(source_unit or "").strip().upper()
+    source = str(source_unit or "").strip()
     if not source:
         return "the source unit is not stated"
-    normalised = source.replace(" ", "_")
-    if normalised not in KNOWN_UNITS and _unit_family(normalised) not in {
-        "JPY", "USD", "EUR", "GBP"
-    }:
+    source_currency, source_scale = parse_unit(source)
+    model_currency, model_scale = parse_unit(model_unit)
+    if not source_currency:
         return f"the source unit {source_unit!r} is not a known currency unit"
-    if _unit_family(normalised) != _unit_family(model_unit):
+    if not model_currency:
+        return f"the model unit {model_unit!r} is not a known currency unit"
+    if source_currency != model_currency:
         return (
             f"the source unit {source_unit!r} is not in the model's currency "
+            f"({model_unit})"
+        )
+    if source_scale != model_scale:
+        if source_scale == 1e3:
+            return (
+                f"the source unit {source_unit!r} is in thousands; the model unit "
+                f"{model_unit!r} is a different scale"
+            )
+        return (
+            f"the source unit {source_unit!r} is not the model's scale "
             f"({model_unit})"
         )
     return ""

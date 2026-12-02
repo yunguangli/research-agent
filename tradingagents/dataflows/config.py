@@ -1,3 +1,4 @@
+import threading
 from contextlib import contextmanager
 from contextvars import Context, ContextVar, copy_context
 from copy import deepcopy
@@ -11,6 +12,39 @@ _config: dict | None = None
 # run, so the data tools it calls read that graph's vendors even when several
 # graphs share a process. LangGraph carries the context into tool calls.
 _run_config: ContextVar[dict | None] = ContextVar("tradingagents_run_config", default=None)
+
+# Actual vendors that served a call in the current run. One dict per run
+# context; the router records only successful calls. A child tool context
+# inherits the same dict object, so concurrent analysts append to one record.
+_vendor_use: ContextVar[dict[str, set[str]] | None] = ContextVar(
+    "tradingagents_vendor_use", default=None
+)
+_vendor_lock = threading.Lock()
+
+
+def record_vendor_use(method: str, vendor: str) -> None:
+    """Record that ``vendor`` answered ``method`` successfully."""
+    current = _vendor_use.get()
+    if current is None:
+        current = {}
+        _vendor_use.set(current)
+    with _vendor_lock:
+        current.setdefault(str(method), set()).add(str(vendor))
+
+
+def vendor_usage() -> dict[str, list[str]]:
+    """Successful vendors by method for this run, sorted for stable output."""
+    current = _vendor_use.get() or {}
+    with _vendor_lock:
+        return {
+            str(method): sorted(str(vendor) for vendor in vendors)
+            for method, vendors in current.items()
+        }
+
+
+def reset_vendor_usage() -> None:
+    """Clear the run's provenance record (used by tests and process boundaries)."""
+    _vendor_use.set(None)
 
 
 def initialize_config():
@@ -45,9 +79,11 @@ def set_config(config: dict):
 def run_config(config: dict):
     """Serve ``config``, over the defaults, to every read made inside the block."""
     token = _run_config.set(_merge(deepcopy(default_config.DEFAULT_CONFIG), config))
+    vendor_token = _vendor_use.set({})
     try:
         yield
     finally:
+        _vendor_use.reset(vendor_token)
         _run_config.reset(token)
 
 
@@ -59,6 +95,7 @@ def run_config_context(config: dict) -> Context:
     """
     context = copy_context()
     context.run(_run_config.set, _merge(deepcopy(default_config.DEFAULT_CONFIG), config))
+    context.run(_vendor_use.set, {})
     return context
 
 

@@ -8,9 +8,10 @@ valuation moves with the run rather than with a number someone typed once.
 from __future__ import annotations
 
 import csv
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 import pandas as pd
+import pytz
 
 from tradingagents.dataflows.bars import load_bars
 from tradingagents.dataflows.errors import NoMarketDataError
@@ -49,6 +50,115 @@ def parse_last_close(text: str) -> float | None:
         return float(undated[-1]) if undated else None
     except (csv.Error, KeyError, TypeError, ValueError):
         return None
+
+
+def parse_last_bars(text: str) -> list[dict]:
+    """The vendor CSV as normalised BAR dicts, oldest last (same order as sent)."""
+    if not text or text.startswith(("DATA_UNAVAILABLE", "NO_DATA_AVAILABLE")):
+        return []
+    rows = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    if len(rows) < 2:
+        return []
+    try:
+        reader = csv.DictReader(rows)
+        fields = {name.lower(): name for name in (reader.fieldnames or [])}
+        wanted = {
+            "date": fields.get("date") or fields.get("timestamp"),
+            "open": fields.get("open"),
+            "high": fields.get("high"),
+            "low": fields.get("low"),
+            "close": fields.get("close"),
+            "volume": fields.get("volume"),
+        }
+        if not wanted["close"]:
+            return []
+        bars: list[dict] = []
+        for row in reader:
+            if not row.get(wanted["close"]):
+                continue
+            item = {"Date": row.get(wanted["date"], "") if wanted["date"] else ""}
+            for key in ("open", "high", "low", "close", "volume"):
+                item[key.capitalize()] = row.get(wanted[key], "") if wanted[key] else ""
+            bars.append(item)
+        return bars
+    except (csv.Error, KeyError, TypeError, ValueError):
+        return []
+
+
+def completed_bars(bars: list[dict], as_of: str) -> list[dict]:
+    """Bars from sessions strictly before ``as_of`` (excludes an intraday print)."""
+    target = str(as_of or "")[:10]
+    return [
+        bar for bar in (bars or [])
+        if str(bar.get("Date") or "")[:10] < target
+    ]
+
+
+def last_completed_bar(bars: list[dict], as_of: str) -> dict | None:
+    completed = completed_bars(bars, as_of)
+    if not completed:
+        return None
+    return max(completed, key=lambda bar: str(bar.get("Date") or ""))
+
+
+def last_bars(symbol: str, as_of: str, lookback_days: int = 15) -> list[dict]:
+    """Bars on or before ``as_of`` for session validation; empty on failure."""
+    try:
+        as_of_date = date.fromisoformat(str(as_of)[:10])
+    except ValueError:
+        return []
+    start = (as_of_date - timedelta(days=lookback_days)).isoformat()
+    try:
+        text = route_to_vendor("get_stock_data", symbol, start, as_of_date.isoformat())
+    except Exception:  # noqa: BLE001 - a session probe must never end a run
+        return []
+    return parse_last_bars(text)
+
+
+# The regular-session close by listing suffix. The table is configuration, not
+# a company branch: an unknown venue returns None and never claims a close.
+_SESSIONS = {
+    ".TW": ("Asia/Taipei", time(13, 30)),
+    ".T": ("Asia/Tokyo", time(15, 0)),
+    ".HK": ("Asia/Hong_Kong", time(16, 0)),
+    ".KS": ("Asia/Seoul", time(15, 30)),
+    ".KQ": ("Asia/Seoul", time(15, 30)),
+    ".SI": ("Asia/Singapore", time(17, 0)),
+    ".NS": ("Asia/Kolkata", time(15, 30)),
+    ".BO": ("Asia/Kolkata", time(15, 30)),
+    ".AX": ("Australia/Sydney", time(16, 0)),
+    "": ("America/New_York", time(16, 0)),
+}
+
+
+def session_closed(
+    symbol: str, as_of: str, now: datetime | None = None,
+) -> bool | None:
+    """Whether the regular session for ``as_of`` has closed.
+
+    ``None`` means the venue is unknown: the caller must not turn an intraday
+    print into a verified close. A historical date is closed by definition.
+    """
+    try:
+        target = date.fromisoformat(str(as_of)[:10])
+    except ValueError:
+        return None
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    if target < current.date():
+        return True
+    if target > current.date():
+        return False
+    suffix = ""
+    text = str(symbol or "").upper()
+    for candidate in sorted(_SESSIONS, key=len, reverse=True):
+        if candidate and text.endswith(candidate):
+            suffix = candidate
+            break
+    if suffix not in _SESSIONS:
+        return None
+    tz_name, close = _SESSIONS[suffix]
+    local = current.astimezone(pytz.timezone(tz_name))
+    return local.time() >= close
 
 
 def last_close(symbol: str, as_of: str, lookback_days: int = 15) -> float | None:

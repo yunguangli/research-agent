@@ -102,6 +102,13 @@ class Line:
     propagation_ref: str = ""
     driver_aliases: list[str] = field(default_factory=list)
     explicit_contract: bool = False
+    # Optional numeric capacity evidence, in the driver's own volume unit. When
+    # all three are present the issue collector can enforce volume <= capacity x
+    # utilisation; when absent the basis is reported as unverified, never guessed.
+    volume_units: float | None = None
+    capacity_units: float | None = None
+    # A residual line is a plug: it reconciles the bridge but is not a driver.
+    residual: bool = False
 
     def __post_init__(self) -> None:
         normalised = PROVENANCE_ALIASES.get(str(self.provenance).strip().lower(), self.provenance)
@@ -184,6 +191,13 @@ class Line:
                     )
                 )
             ),
+            volume_units=_opt(data.get("volume_units")),
+            capacity_units=_opt(data.get("capacity_units")),
+            residual=(
+                bool(data.get("residual"))
+                if "residual" in data
+                else "residual" in f"{data.get('label') or ''} {data.get('formula') or ''}".lower()
+            ),
         )
 
 
@@ -217,6 +231,10 @@ class Bridge:
     lines: list[Line]
     declared_total: float | None = None
     cite: list[Citation] = field(default_factory=list)
+    # What the base represents: a full-year actual, a guided period, a model
+    # forecast, an LTM, or the latest-quarter run-rate. Structured, never parsed
+    # from the narrative. Empty means "not declared" (legacy/inferred).
+    base_kind: str = ""
 
     @property
     def total(self) -> float:
@@ -227,13 +245,19 @@ class Bridge:
         calculated = self.total
         declared = self.declared_total if self.declared_total is not None else calculated
         difference = calculated - declared
+        # A displayed total is rounded to the model unit; 47.46 vs 47.50 is
+        # publication rounding, not a broken identity. Use the same model-unit
+        # tolerance as the kernel, with a relative allowance for large totals.
+        tolerance = max(0.15, abs(declared) * 1e-9)
         return BridgeArithmetic(
             base=self.base_value,
             components=[line.value for line in self.lines],
             calculated_total=calculated,
             declared_total=declared,
             difference=difference,
-            reconciliation_status="VERIFIED" if abs(difference) <= 1e-9 else "UNRESOLVED",
+            reconciliation_status=(
+                "VERIFIED" if abs(difference) <= tolerance else "UNRESOLVED"
+            ),
         )
 
     @property
@@ -247,6 +271,7 @@ class Bridge:
             "target_period": self.target_period,
             "base_value": self.base_value,
             "declared_total": self.declared_total,
+            "base_kind": self.base_kind,
             "lines": [line.to_dict() for line in self.lines],
             "cite": [c.to_dict() for c in self.cite],
         }
@@ -263,6 +288,7 @@ class Bridge:
             else float(data["declared_total"]),
             lines=[Line.from_dict(line) for line in data.get("lines", [])],
             cite=[Citation.from_dict(c) for c in data.get("cite", [])],
+            base_kind=str(data.get("base_kind") or ""),
         )
 
 
@@ -468,6 +494,8 @@ class ValuationSpec:
     price_source: str = ""            # USER_EXPLICIT | VERIFIED_CLOSE | REPORT_PRICE | SPEC_PRICE
     price_as_of: str = ""             # the date the price belongs to
     price_ref: str = ""               # the source that supplied it
+    price_session: str = ""           # CLOSED | INTRADAY | empty
+    price_session_status: str = ""    # COMPLETE_OFFICIAL_CLOSE | PROVISIONAL | INCOMPLETE | SINGLE_PRINT
     fair_value_low: float | None = None
     fair_value_high: float | None = None
     fair_value_basis: str = ""        # which share base the range refers to
@@ -541,25 +569,46 @@ class ValuationSpec:
 
 @dataclass
 class Consensus:
-    """An external forecast to compare against, e.g. a Bloomberg consensus."""
+    """An external forecast to compare against, e.g. a Bloomberg consensus.
+
+    ``contributor_count`` and ``consensus_provider`` are carried on the record
+    so the classification layer can apply the configurable consensus rule to the
+    spec's own metadata instead of guessing from the source text.
+    """
 
     source: str
     eps_basis: str = ""
     periods: dict[str, dict[str, float]] = field(default_factory=dict)
+    contributor_count: int = 1
+    consensus_provider: str = ""
 
     def to_dict(self) -> dict:
-        return {"source": self.source, "eps_basis": self.eps_basis, "periods": self.periods}
+        return {
+            "source": self.source,
+            "eps_basis": self.eps_basis,
+            "periods": self.periods,
+            "contributor_count": self.contributor_count,
+            "consensus_provider": self.consensus_provider,
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> Consensus:
+        try:
+            count = int(data.get("contributor_count", 1) or 1)
+        except (TypeError, ValueError):
+            count = 1
         return cls(
             source=data.get("source", ""),
             eps_basis=data.get("eps_basis", ""),
             periods={
-                str(label): {k: float(v) for k, v in row.items() if v is not None}
-                for label, row in (data.get("periods") or {}).items()
-                if isinstance(row, dict)
+                str(label): {
+                    str(metric): float(value)
+                    for metric, value in (period or {}).items()
+                }
+                for label, period in (data.get("periods") or {}).items()
             },
+            contributor_count=count,
+            consensus_provider=str(data.get("consensus_provider") or ""),
         )
 
 
@@ -784,6 +833,44 @@ class InvestmentProject:
 
 
 @dataclass
+class CapacityRow:
+    """One capacity observation with its basis.
+
+    A year-end number and an annual average are different quantities. Storing
+    the basis with the value lets the kernel derive an average by rule instead
+    of comparing two incompatible points.
+    """
+
+    period: str
+    value: float | None = None
+    unit: str = ""
+    basis: str = ""
+    source_refs: list[str] = field(default_factory=list)
+    note: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "period": self.period,
+            "value": self.value,
+            "unit": self.unit,
+            "basis": self.basis,
+            "source_refs": self.source_refs,
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> CapacityRow:
+        return cls(
+            period=str(data.get("period") or data.get("label") or ""),
+            value=_opt(data.get("value")),
+            unit=str(data.get("unit") or ""),
+            basis=str(data.get("basis") or "").strip().upper(),
+            source_refs=[str(ref) for ref in _sequence(data.get("source_refs"))],
+            note=str(data.get("note") or ""),
+        )
+
+
+@dataclass
 class ModelSpec:
     """Everything the kernel needs. Missing inputs stay missing; they are never
     filled with a silent default, because the report must show the gap."""
@@ -801,9 +888,17 @@ class ModelSpec:
     share_bases: list[ShareBase]
     valuation: ValuationSpec
     quarterly: dict[str, Financials] = field(default_factory=dict)
+    # The locked source layer for reported actuals, and the citation metadata
+    # behind each guidance row. Both are optional; a spec written before these
+    # fields loads unchanged.
+    source_actuals: dict[str, Financials] = field(default_factory=dict)
+    guidance_meta: dict[str, dict] = field(default_factory=dict)
     quarterly_plan: dict | None = None
     quarterly_fy: str = ""
     h1_label: str = ""
+    # Where the quarterly split comes from. Empty means the default seasonality
+    # was assumed; the issue collector reports it as unvalidated.
+    seasonality_source: str = ""
     segments: dict[str, list[Segment]] = field(default_factory=dict)
     # True when the corpus discloses segment results, whether or not the model
     # carries them. It separates "no dominant segment" from "segment data missing".
@@ -830,6 +925,9 @@ class ModelSpec:
     # Optional share-count ledger. When absent, the named ShareBase entries are
     # the source of truth.
     capital_structure: CapitalStructure | None = None
+    # Optional capacity observations. Each row says whether its value is an
+    # average, a year-end count or a latest-quarter run-rate.
+    capacity_schedule: list[CapacityRow] = field(default_factory=list)
     trigger_taxonomy_version: int = 2
 
     def __post_init__(self) -> None:
@@ -870,9 +968,12 @@ class ModelSpec:
             "guidance": {k: v.to_dict() for k, v in self.guidance.items()},
             "forecast": {k: v.to_dict() for k, v in self.forecast.items()},
             "quarterly": {k: v.to_dict() for k, v in self.quarterly.items()},
+            "source_actuals": {k: v.to_dict() for k, v in self.source_actuals.items()},
+            "guidance_meta": self.guidance_meta,
             "quarterly_plan": self.quarterly_plan,
             "quarterly_fy": self.quarterly_fy,
             "h1_label": self.h1_label,
+            "seasonality_source": self.seasonality_source,
             "segments": {k: [s.to_dict() for s in v] for k, v in self.segments.items()},
             "segment_disclosure": self.segment_disclosure,
             "segment_reconciliation_controlling": self.segment_reconciliation_controlling,
@@ -890,6 +991,7 @@ class ModelSpec:
             "projects": [p.to_dict() if hasattr(p, "to_dict") else p for p in self.projects],
             "sector": self.sector,
             "capital_structure": self.capital_structure.to_dict() if self.capital_structure else None,
+            "capacity_schedule": [row.to_dict() for row in self.capacity_schedule],
         }
 
     @classmethod
@@ -907,9 +1009,16 @@ class ModelSpec:
             guidance=_financials(data.get("guidance")),
             forecast=_financials(data.get("forecast")),
             quarterly=_financials(data.get("quarterly")),
+            source_actuals=_financials(data.get("source_actuals")),
+            guidance_meta={
+                str(label): dict(meta)
+                for label, meta in _mapping(data.get("guidance_meta")).items()
+                if isinstance(meta, dict)
+            },
             quarterly_plan=data.get("quarterly_plan") or None,
             quarterly_fy=data.get("quarterly_fy", ""),
             h1_label=data.get("h1_label", ""),
+            seasonality_source=str(data.get("seasonality_source") or ""),
             segments={
                 k: [Segment.from_dict(s) for s in _sequence(v)]
                 for k, v in _mapping(data.get("segments")).items()
@@ -941,6 +1050,11 @@ class ModelSpec:
                 CapitalStructure.from_dict(data["capital_structure"])
                 if isinstance(data.get("capital_structure"), dict) else None
             ),
+            capacity_schedule=[
+                CapacityRow.from_dict(row)
+                for row in _sequence(data.get("capacity_schedule"))
+                if isinstance(row, dict)
+            ],
             trigger_taxonomy_version=int(data.get("trigger_taxonomy_version", 2)),
         )
 

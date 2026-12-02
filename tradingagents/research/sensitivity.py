@@ -12,11 +12,10 @@ and values the result. Nothing is estimated outside the model.
 from __future__ import annotations
 
 import copy
-import os
 import re
 from dataclasses import dataclass, field
 
-from . import kernel, valuation as valuation_module
+from . import kernel, rounding, valuation as valuation_module
 from .schemas import Line, ModelError, ModelSpec
 
 
@@ -46,6 +45,15 @@ class Sensitivity:
     cash_flow_impact: float | None = None
     eps_impact: float | None = None
     fair_value_impact: float | None = None
+    expected_return_impact: float | None = None
+    # Pre-shock levels, kept so a propagation check can use a relative
+    # tolerance instead of treating a display-rounded zero as no effect.
+    base_revenue: float | None = None
+    base_operating_profit: float | None = None
+    base_net_income: float | None = None
+    base_eps: float | None = None
+    base_fair_value: float | None = None
+    base_expected_return: float | None = None
     propagation_path: list[str] = field(default_factory=list)
     evidence_refs: list[str] = field(default_factory=list)
     valuation_method: str = ""
@@ -54,10 +62,21 @@ class Sensitivity:
     # assumption line inside it. Legacy driver slugs are aliases, never ids.
     bridge_id: str = ""
     model_field_id: str = ""
+    metric: str = ""
+    target_period: str = ""
+    link_key: str = ""
+    linked_to: str = ""
+    duplicate_of: str = ""
     aliases: list[str] = field(default_factory=list)
     # The magnitude top-N set, fixed before verification and before the display
     # reorder. A failed row keeps its candidacy for the audit table.
     controlling_candidate: bool = False
+    # Rule-based controlling evidence: the line's absolute contribution to its
+    # own target-period bridge, fixed before the shock. A row whose fair-value
+    # impact is zero because propagation broke can no longer hide from the
+    # controlling set.
+    controlling_share: float = 0.0
+    controlling_reason: str = ""
 
     @property
     def decision_eligible(self) -> bool:
@@ -73,8 +92,15 @@ class Sensitivity:
             "model_field": self.model_field,
             "bridge_id": self.bridge_id,
             "model_field_id": self.model_field_id,
+            "metric": self.metric,
+            "target_period": self.target_period,
+            "link_key": self.link_key,
+            "linked_to": self.linked_to,
+            "duplicate_of": self.duplicate_of,
             "aliases": list(self.aliases),
             "controlling_candidate": self.controlling_candidate,
+            "controlling_share": self.controlling_share,
+            "controlling_reason": self.controlling_reason,
             "decision_eligible": self.decision_eligible,
             "base_assumption": self.base_assumption,
             "alternative_assumption": self.alternative_assumption,
@@ -85,6 +111,13 @@ class Sensitivity:
             "cash_flow_impact": self.cash_flow_impact,
             "eps_impact": self.eps_impact,
             "fair_value_impact": self.fair_value_impact,
+            "expected_return_impact": self.expected_return_impact,
+            "base_revenue": self.base_revenue,
+            "base_operating_profit": self.base_operating_profit,
+            "base_net_income": self.base_net_income,
+            "base_eps": self.base_eps,
+            "base_fair_value": self.base_fair_value,
+            "base_expected_return": self.base_expected_return,
             "propagation_path": self.propagation_path,
             "evidence_refs": self.evidence_refs,
             "valuation_method": self.valuation_method,
@@ -103,26 +136,57 @@ def _midpoint(value: valuation_module.Valuation) -> float:
     return 0.0
 
 
+REL_TOL = rounding.REL_TOL
+
+
+def _changed(delta: float | None, base: float | None) -> bool:
+    """Whether ``delta`` is a real move against the pre-shock level.
+
+    Display rounding once turned a small but real effect into 0.00 and the
+    propagation gate then treated the row as broken. The one rounding module
+    owns the comparison and the display format.
+    """
+    return rounding.changed(delta, base)
+
+
 def has_effect(item: Sensitivity) -> bool:
     """Whether the shock moved anything a reader could act on."""
-    return any(
-        abs(value or 0) > 1e-9
-        for value in (
-            item.revenue_impact,
-            item.operating_profit_impact,
-            item.pretax_profit_impact,
-            item.net_income_impact,
-            item.cash_flow_impact,
-            item.eps_impact,
-            item.fair_value_impact,
-        )
+    return any((
+        _changed(item.revenue_impact, item.base_revenue),
+        _changed(item.operating_profit_impact, item.base_operating_profit),
+        _changed(item.pretax_profit_impact, item.base_operating_profit),
+        _changed(item.net_income_impact, item.base_net_income),
+        _changed(item.cash_flow_impact, item.base_net_income),
+        _changed(item.eps_impact, item.base_eps),
+        _changed(item.fair_value_impact, item.base_fair_value),
+    ))
+
+
+def validate_propagation(item: Sensitivity) -> list[str]:
+    """Downstream stages that a material shock failed to move.
+
+    This is the pure predicate behind the audit table and the publication gate:
+    a moved operating profit with a frozen net income, EPS or fair value is a
+    broken chain, never a harmless zero.
+    """
+    problems: list[str] = []
+    stages = (
+        ("net income", item.net_income_impact, item.base_net_income,
+         item.operating_profit_impact),
+        ("EPS", item.eps_impact, item.base_eps, item.net_income_impact),
+        ("fair value", item.fair_value_impact, item.base_fair_value,
+         item.operating_profit_impact),
+        ("expected return", item.expected_return_impact, item.base_expected_return,
+         item.operating_profit_impact),
     )
-
-
-def _feature(name: str) -> bool:
-    """Environment-only rollout flag; never a config key."""
-    value = os.environ.get(f"TRADINGAGENTS_FEATURE_{name}", "")
-    return value.strip().lower() in {"1", "true", "yes", "on"}
+    for label, value, base, upstream in stages:
+        if upstream is None or not _changed(upstream, None):
+            continue
+        if value is None:
+            continue
+        if not _changed(value, base):
+            problems.append(label)
+    return problems
 
 
 def _declares_zero_pass_through(line) -> bool:
@@ -139,25 +203,28 @@ def _propagation_failure(item: Sensitivity, metric: str, line) -> str:
     """
     stages = {
         "revenue": (
-            ("operating-profit", item.operating_profit_impact),
-            ("net-income", item.net_income_impact),
-            ("EPS", item.eps_impact),
-            ("fair-value", item.fair_value_impact),
+            ("operating-profit", item.operating_profit_impact, item.base_operating_profit),
+            ("net-income", item.net_income_impact, item.base_net_income),
+            ("EPS", item.eps_impact, item.base_eps),
+            ("fair-value", item.fair_value_impact, item.base_fair_value),
+            ("expected-return", item.expected_return_impact, item.base_expected_return),
         ),
         "operating_profit": (
-            ("net-income", item.net_income_impact),
-            ("EPS", item.eps_impact),
-            ("fair-value", item.fair_value_impact),
+            ("net-income", item.net_income_impact, item.base_net_income),
+            ("EPS", item.eps_impact, item.base_eps),
+            ("fair-value", item.fair_value_impact, item.base_fair_value),
+            ("expected-return", item.expected_return_impact, item.base_expected_return),
         ),
         "net_profit": (
-            ("EPS", item.eps_impact),
-            ("fair-value", item.fair_value_impact),
+            ("EPS", item.eps_impact, item.base_eps),
+            ("fair-value", item.fair_value_impact, item.base_fair_value),
+            ("expected-return", item.expected_return_impact, item.base_expected_return),
         ),
     }.get(metric, ())
-    for stage, value in stages:
+    for stage, value, base in stages:
         if value is None:
             continue
-        if abs(value) <= 1e-9 and not _declares_zero_pass_through(line):
+        if not _changed(value, base) and not _declares_zero_pass_through(line):
             return stage
     return ""
 
@@ -173,6 +240,19 @@ def _propagation_path(metric: str) -> list[str]:
     return [metric, "fair_value"]
 
 
+def _later_forecast_labels(spec, period: str) -> list[str]:
+    """Annual forecast periods declared after ``period``, in model order."""
+    labels = [
+        str(getattr(candidate, "label", ""))
+        for candidate in (getattr(spec, "periods", []) or [])
+        if str(getattr(candidate, "kind", "")) == "annual"
+        and str(getattr(candidate, "basis", "")) != "actual"
+    ]
+    if period not in labels:
+        return []
+    return labels[labels.index(period) + 1:]
+
+
 def _shift_net_profit(shock, base_model, spec, period: str, operating_delta: float,
                       mode: str = "carry") -> None:
     """Carry an operating-profit move to net profit through the model's own tax.
@@ -183,10 +263,6 @@ def _shift_net_profit(shock, base_model, spec, period: str, operating_delta: flo
     The bridge is rebased with one explicit pass-through line, keeping its other
     lines and provenance intact.
     """
-    if not _feature("SENSITIVITY_INVARIANTS_V1") and any(
-        bridge.metric == "net_profit" for bridge in shock.bridges
-    ):
-        return                              # flag off: the historical behaviour
     row = next((candidate for candidate in base_model.rows if candidate.label == period), None)
     financials = shock.forecast.get(period)
     if (
@@ -247,6 +323,7 @@ def _shift_net_profit(shock, base_model, spec, period: str, operating_delta: flo
     # later periods); in ``per_period`` mode the caller applies each later
     # period's own delta, so only the immediate next period is carried here.
     current = period
+    updated = {period}
     while True:
         later = next(
             (
@@ -267,9 +344,23 @@ def _shift_net_profit(shock, base_model, spec, period: str, operating_delta: flo
         later_flow = shock.cashflow.get(later.target_period)
         if later_flow is not None and later_flow.net_profit is not None:
             later_flow.net_profit += net_delta
+        updated.add(later.target_period)
         if mode != "carry":
             break
         current = later.target_period
+    # A model without a net-profit bridge is still a multi-year model. The
+    # operating-profit level shift must move every later forecast row, or EPS
+    # and fair value stay frozen and the row is falsely labelled non-controlling.
+    if mode == "carry":
+        for label in _later_forecast_labels(spec, period):
+            if label in updated:
+                continue
+            later_financials = shock.forecast.get(label)
+            if later_financials is not None and later_financials.net_profit is not None:
+                later_financials.net_profit += net_delta
+            later_flow = shock.cashflow.get(label)
+            if later_flow is not None and later_flow.net_profit is not None:
+                later_flow.net_profit += net_delta
     # The cash-flow statement restates net profit; leaving it behind makes the
     # kernel reject the shock as an internal contradiction.
     flow = shock.cashflow.get(period)
@@ -293,8 +384,10 @@ def _operating_delta_from_revenue(base_model, period: str, revenue_delta: float)
     return revenue_delta * operating_change / revenue_change
 
 
-def _apply_shift(shock, base_model, spec, metric: str, period: str, delta: float,
-                 follow: bool = True, net_mode: str = "carry") -> None:
+def _apply_shift(
+    shock, base_model, spec, metric: str, period: str, delta: float,
+    follow: bool = True, net_mode: str = "carry", line=None, bridge=None,
+) -> None:
     """Move one period's level and every later period built on it.
 
     A bridge is a decomposition of a level, not an isolated fact: if FY3/27
@@ -326,12 +419,18 @@ def _apply_shift(shock, base_model, spec, metric: str, period: str, delta: float
             # period; the later iterations of a level shift must not repeat it.
             if first:
                 _shift_net_profit(shock, base_model, spec, period, delta, mode=net_mode)
-        elif metric == "revenue" and (
-            first or not _feature("SENSITIVITY_INVARIANTS_V1")
-        ):
+        elif metric == "revenue" and first:
             # The shock is a one-year move: the later periods carry the same
             # level through the operating-profit walk, not a second pass-through.
-            operating_delta = _operating_delta_from_revenue(base_model, period, delta)
+            operating_delta = None
+            if bridge is not None and line is not None:
+                operating_delta = _linked_operating_delta(
+                    spec, bridge, line, delta
+                )
+            if operating_delta is None:
+                operating_delta = _operating_delta_from_revenue(
+                    base_model, period, delta
+                )
             if operating_delta:
                 # The operating-profit bridge must still tie: the revenue shock
                 # lands as one explicit pass-through line rather than silently
@@ -363,6 +462,13 @@ def _apply_shift(shock, base_model, spec, metric: str, period: str, delta: float
                     shock, base_model, spec, "operating_profit", period, operating_delta,
                     follow=True, net_mode="carry",
                 )
+        elif metric == "net_profit":
+            # A direct net-profit bridge shock must move the cash-flow statement
+            # too; leaving it behind makes the kernel reject the shock as an
+            # internal contradiction even though the bridge itself ties.
+            flow = shock.cashflow.get(period)
+            if flow is not None and flow.net_profit is not None:
+                flow.net_profit += delta
         later = next(
             (
                 bridge
@@ -371,9 +477,7 @@ def _apply_shift(shock, base_model, spec, metric: str, period: str, delta: float
             ),
             None,
         )
-        if later is not None and (
-            follow or _feature("SENSITIVITY_INVARIANTS_V1")
-        ):
+        if later is not None and follow:
             # The next bridge starts from this period's level even when this
             # call does not walk into it; a stale base fails the kernel.
             later.base_value += delta
@@ -404,6 +508,68 @@ def _canonical_driver_key(text: str) -> str:
     """
     base = re.split(r"[/\(\[]", str(text or ""), maxsplit=1)[0]
     return _slug(base)
+
+
+def _driver_link_key(line) -> str:
+    """A key shared by the revenue and operating-profit line for one driver.
+
+    The builder's ``driver_id`` often prefixes the statement line (``rev_price``
+    / ``op_price``); stripping that prefix links the two representations. A
+    spec without ids falls back to the canonical label.
+    """
+    driver_id = str(getattr(line, "driver_id", "") or "").lower()
+    key = re.sub(
+        r"^(?:rev|revenue|sales|op|operating_profit|operating)_", "", driver_id
+    )
+    if key:
+        return key
+    return _canonical_driver_key(
+        getattr(line, "driver", "") or getattr(line, "label", "")
+    )
+
+
+def _linked_operating_line(spec, revenue_bridge, line):
+    operating = next(
+        (
+            bridge
+            for bridge in getattr(spec, "bridges", []) or []
+            if bridge.metric == "operating_profit"
+            and bridge.target_period == revenue_bridge.target_period
+        ),
+        None,
+    )
+    if operating is None:
+        return None
+    key = _driver_link_key(line)
+    return next(
+        (candidate for candidate in operating.lines if _driver_link_key(candidate) == key),
+        None,
+    )
+
+
+def _linked_operating_delta(spec, revenue_bridge, line, revenue_delta: float):
+    """The OP move implied by the linked OP line, or None when unlinked.
+
+    A model that states the same price/mix driver on both statements has one
+    economic shock. The revenue line's alternative maps to the OP line's
+    alternative; a custom delta scales by the OP line's own flow-through.
+    """
+    operating_line = _linked_operating_line(spec, revenue_bridge, line)
+    if operating_line is None:
+        return None
+    revenue_alternative = getattr(line, "alternative", None)
+    revenue_value = float(getattr(line, "value", 0) or 0)
+    operating_value = float(getattr(operating_line, "value", 0) or 0)
+    operating_alternative = getattr(operating_line, "alternative", None)
+    if (
+        revenue_alternative is not None
+        and operating_alternative is not None
+        and abs(revenue_delta - (float(revenue_alternative) - revenue_value)) <= 1e-9
+    ):
+        return float(operating_alternative) - operating_value
+    if abs(revenue_value) > 1e-9:
+        return revenue_delta * operating_value / revenue_value
+    return None
 
 
 def _canonical_driver_map(spec) -> dict[str, str]:
@@ -486,7 +652,7 @@ def rank(
     )
     basis = spec.valuation.fair_value_basis or spec.eps_basis
     base_eps = base_row.eps.get(basis) if base_row else None
-    multiple_mid = (
+    multiple_mid = base_valuation.multiple_base or (
         spec.valuation.fair_value_multiple_low + spec.valuation.fair_value_multiple_high
     ) / 2
     # Fair value is EPS x the model's own mid multiple: a declared band is a
@@ -496,6 +662,10 @@ def rank(
         if base_eps is not None and multiple_mid
         else _midpoint(base_valuation)
     )
+    try:
+        base_price = float(spec.valuation.price)
+    except (TypeError, ValueError, AttributeError):
+        base_price = 0.0
 
     results: list[Sensitivity] = []
     gaps: list[str] = []
@@ -539,7 +709,10 @@ def rank(
             delta = line.alternative - line.value
             # The shock changes a level, so every later period built on it moves
             # too: rebase each downstream bridge and carry the delta forward.
-            _apply_shift(shock, base_model, spec, bridge.metric, bridge.target_period, delta)
+            _apply_shift(
+                shock, base_model, spec, bridge.metric, bridge.target_period, delta,
+                line=line, bridge=bridge,
+            )
             try:
                 model = kernel.run(shock)
                 value = valuation_module.value(model)
@@ -624,7 +797,12 @@ def rank(
                     ),
                     eps_impact=_delta(base_eps, reported_eps) if eps_verified else None,
                     fair_value_impact=(
-                        _truncate(fair_value - base_fair) if reported_fair is not None else None
+                        fair_value - base_fair if reported_fair is not None else None
+                    ),
+                    expected_return_impact=(
+                        (fair_value - base_fair) / base_price
+                        if reported_fair is not None and base_price and base_price > 0
+                        else None
                     ),
                     pretax_profit_impact=_delta(
                         base_row.ordinary_profit if base_row else None, row.ordinary_profit
@@ -633,6 +811,14 @@ def rank(
                     # D&A and working capital are unchanged by the shock, so the
                     # cash-flow move equals the net-income move.
                     cash_flow_impact=net_income_impact,
+                    base_revenue=base_row.revenue if base_row else None,
+                    base_operating_profit=base_row.operating_profit if base_row else None,
+                    base_net_income=base_row.net_profit if base_row else None,
+                    base_eps=base_eps,
+                    base_fair_value=base_fair,
+                    base_expected_return=(
+                        (base_fair / base_price - 1) if base_price and base_fair else None
+                    ),
                     propagation_path=_propagation_path(bridge.metric),
                     evidence_refs=[c.document_id for c in line.cite],
                     valuation_method=(
@@ -643,24 +829,58 @@ def rank(
                     ),
                     bridge_id=bridge_id,
                     model_field_id=model_field_id,
+                    metric=bridge.metric,
+                    target_period=bridge.target_period,
+                    link_key=_driver_link_key(line),
+                    controlling_share=(
+                        abs(float(line.value or 0))
+                        / max(
+                            1.0,
+                            sum(abs(float(getattr(candidate, "value", 0) or 0))
+                                for candidate in bridge.lines),
+                        )
+                    ),
                     aliases=[alias for alias in aliases if alias and alias != sensitivity_id],
                 )
-            if _feature("SENSITIVITY_INVARIANTS_V1"):
-                failure = _propagation_failure(item, bridge.metric, line)
-                if failure:
-                    # Keep the row so the driver stays visible, but its zero is
-                    # not a result: mark it unverified and render it unavailable.
-                    item.verification_status = "UNVERIFIED"
-                    item.valuation_method = "unavailable"
-                    gaps.append(
-                        f"SENSITIVITY_PROPAGATION_FAILED: {line.driver or line.label}: the "
-                        f"shock produced no {failure} effect"
-                    )
+            failure = _propagation_failure(item, bridge.metric, line)
+            if failure:
+                # Keep the row so the driver stays visible, but its zero is
+                # not a result: mark it unverified and render it unavailable.
+                item.verification_status = "UNVERIFIED"
+                item.valuation_method = "unavailable"
+                gaps.append(
+                    f"SENSITIVITY_PROPAGATION_FAILED: {line.driver or line.label}: the "
+                    f"shock produced no {failure} effect"
+                )
             results.append(item)
+    # A revenue line and an operating-profit line can state the same economic
+    # driver (price/mix, volume) on two statements. Run one shock, publish the
+    # more direct OP representation, and keep the revenue id as an alias.
+    linked_components: set[str] = set()
+    operating_by_link = {
+        (item.target_period, item.link_key): item
+        for item in results
+        if item.metric == "operating_profit" and item.link_key
+    }
+    for item in results:
+        if item.metric != "revenue" or not item.link_key:
+            continue
+        operating_item = operating_by_link.get((item.target_period, item.link_key))
+        if operating_item is None:
+            continue
+        item.linked_to = operating_item.sensitivity_id
+        item.duplicate_of = operating_item.sensitivity_id
+        item.verification_status = "LINKED_COMPONENT"
+        if item.sensitivity_id not in operating_item.aliases:
+            operating_item.aliases.append(item.sensitivity_id)
+        linked_components.add(item.sensitivity_id)
+
     # A changed assumption whose outputs are all zero is not a sensitivity: it is
     # a broken propagation. Record it as a gap so the driver cannot look harmless.
     surviving: list[Sensitivity] = []
     for item in results:
+        if item.sensitivity_id in linked_components:
+            continue
         if item.verification_status == "UNVERIFIED" or has_effect(item):
             surviving.append(item)
         else:
@@ -668,8 +888,12 @@ def rank(
                 f"SENSITIVITY_PROPAGATION_FAILED: {item.driver}: the shock produced no "
                 "revenue, profit, EPS or fair-value change"
             )
-    # 1. Controlling candidates: magnitude top-N, fixed before verification.
-    ordered = mark_controlling(surviving, top)
+    # 1. Controlling candidates: a rule on the unshocked bridge-line share,
+    # fixed before verification. The magnitude top-N remains only the fallback
+    # for a synthetic spec with no bridge shares.
+    ordered = mark_controlling_by_share(
+        surviving, top, valuation_period=base_valuation.period
+    )
     # 2. Display order: decision-eligible first, then magnitude, stable ties.
     published = sorted(
         ordered,
@@ -683,6 +907,65 @@ def rank(
     # of its aliases; the same driver may not be both verified and failed.
     gaps = filter_gaps(spec, published, gaps)
     return published, gaps
+
+
+def _controlling_threshold() -> float:
+    """The bridge-line share at which a driver is controlling evidence.
+
+    Config-driven: no ticker or sector branch. A line below the threshold is a
+    ranked sensitivity, not a controlling input.
+    """
+    try:
+        from tradingagents.dataflows.config import get_config
+
+        value = (get_config() or {}).get("sensitivity_controlling_share_threshold", 0.25)
+        return max(0.0, min(1.0, float(value)))
+    except Exception:  # noqa: BLE001 - a missing config uses the universal default
+        return 0.25
+
+
+def mark_controlling_by_share(
+    items: list[Sensitivity], top: int, threshold: float | None = None,
+    valuation_period: str = "",
+) -> list[Sensitivity]:
+    """Flag the rule-based controlling set, independent of the shocked impact.
+
+    A driver is controlling when its unshocked bridge line carries at least
+    ``threshold`` of its target-period bridge. The magnitude top-N is retained
+    as a fallback only when no line share is available (synthetic specs).
+    """
+    cut = _controlling_threshold() if threshold is None else threshold
+    ordered = sorted(
+        items,
+        key=lambda item: (-abs(item.fair_value_impact or 0), item.sensitivity_id),
+    )
+    top_n = max(1, top)
+    for position, item in enumerate(ordered):
+        # A high-share row that failed propagation is still controlling only
+        # when it is also in the magnitude top-N. Otherwise it is a published
+        # qualification, not a reason to withhold the validated decision.
+        share_based = item.controlling_share >= cut
+        top_row = position < top_n
+        # A later-period bridge does not feed the valuation period's EPS; a
+        # failed row there is a qualification unless it is a magnitude top-N.
+        same_period = (
+            not valuation_period
+            or not item.target_period
+            or item.target_period == valuation_period
+        )
+        item.controlling_candidate = bool(
+            share_based and (item.decision_eligible or top_row or same_period)
+        )
+        if item.controlling_candidate:
+            item.controlling_reason = (
+                f"bridge line share {item.controlling_share:.0%} >= {cut:.0%}"
+                + ("" if item.decision_eligible else f"; magnitude top-{top_n}")
+            )
+    if not any(item.controlling_candidate for item in ordered):
+        for item in ordered[:top_n]:
+            item.controlling_candidate = True
+            item.controlling_reason = f"magnitude top-{top_n} fallback"
+    return ordered
 
 
 def mark_controlling(items: list[Sensitivity], top: int) -> list[Sensitivity]:
@@ -769,14 +1052,12 @@ def render(items: list[Sensitivity]) -> str:
 
 
 def _delta(before: float | None, after: float | None) -> float | None:
+    # Keep full precision: a display-rounded zero is not evidence that the
+    # shock failed to propagate.
     if before is None or after is None:
         return None
-    return _truncate(after - before)
-
-
-def _truncate(value: float) -> float:
-    return round(value, 2)
+    return after - before
 
 
 def _fmt(value: float | None) -> str:
-    return "—" if value is None else f"{value:+,.2f}"
+    return rounding.fmt(value)

@@ -26,7 +26,9 @@ calls: list = []
 def test_no_arguments_still_runs_an_analysis(runner):
     assert runner.invoke(m.app, []).exit_code == 0
     no_flags = {"ticker": None, "date": None, "analysts": None, "save": None, "show": None,
-                "html": None, "run_purpose": None}
+                "html": None, "run_purpose": None,
+                "fundamentals_review": None, "fundamentals_review_provider": None,
+                "fundamentals_review_llm": None, "fundamentals_review_backend_url": None}
     assert calls == [("analysis", {"checkpoint": None, "portfolio": None, "flags": no_flags,
                                    "log_level": "WARNING"})]
 

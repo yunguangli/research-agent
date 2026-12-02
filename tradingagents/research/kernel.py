@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from . import contracts
 from .schemas import Financials, ModelError, ModelSpec
 
 TOL = 0.15          # model-unit tolerance, i.e. ¥0.15bn on rounded disclosures
@@ -41,6 +42,10 @@ class PeriodRow:
     operating_margin: float | None
     eps: dict[str, float] = field(default_factory=dict)
     sources: dict[str, str] = field(default_factory=dict)
+    # The reported diluted EPS for an actual period, when the filing or vendor
+    # states it. It is the reader-facing actual even when the model's own share
+    # basis computes a slightly different number.
+    reported_eps: float | None = None
 
 
 @dataclass
@@ -73,12 +78,21 @@ def _unit_scale(unit: str) -> tuple[float, float]:
     factor against the share price. Getting this wrong is a factor-of-1000 error
     in the two numbers a reader checks first, so it is derived once, explicitly.
     """
-    suffix = unit.rsplit("_", 1)[-1].lower()
-    if suffix == "bn":
+    text = str(unit or "").strip().upper().replace(" ", "_")
+    suffix = text.rsplit("_", 1)[-1].lower() if "_" in text else ""
+    if suffix in {"bn", "b", "billion"}:
         return 1000.0, 1.0 / 1000.0
-    if suffix == "m":
+    if suffix in {"m", "mm", "mn", "million"}:
         return 1.0, 1.0
-    raise ModelError(f"Unsupported model unit {unit!r}; use e.g. JPY_bn or USD_m")
+    if suffix in {"k", "th", "thousand"}:
+        return 0.001, 1000.0
+    if not suffix:
+        # A bare currency is an amount in units, not millions: EPS divides by
+        # the share count, and market cap multiplies it back.
+        return 1e-6, 1e6
+    raise ModelError(
+        f"Unsupported model unit {unit!r}; use e.g. JPY_bn, TWD_m, KRW_k or USD"
+    )
 
 
 def eps(net_profit: float, shares_m: float, unit: str) -> float:
@@ -163,7 +177,6 @@ def run(spec: ModelSpec, *, strict: bool = True) -> ModelResult:
     for project in spec.projects:
         def _pget(key: str, project=project):
             return getattr(project, key, "") if not isinstance(project, dict) else project.get(key, "")
-
         name = _pget("project_name") or _pget("project_id") or "project"
         dated = [
             (key, str(_pget(key) or ""))
@@ -188,6 +201,11 @@ def run(spec: ModelSpec, *, strict: bool = True) -> ModelResult:
                 f"{name} states capex but no commissioning date: its contribution timing "
                 "is unverified.",
             )
+
+    from .capacity import validate as validate_capacity
+
+    for message in validate_capacity(spec):
+        _warn(spec, message)
 
     declared = {p.label for p in spec.periods}
     for group_name, group in (
@@ -247,6 +265,7 @@ def run(spec: ModelSpec, *, strict: bool = True) -> ModelResult:
 
     # Bridges fill or confirm revenue / operating profit for the target period.
     for bridge in spec.bridges:
+        _check_bridge_base(spec, bridge, errors)
         if bridge.base_period == bridge.target_period:
             errors.append(
                 f"{bridge.metric} bridge goes from {bridge.base_period} to itself: a bridge "
@@ -326,6 +345,12 @@ def run(spec: ModelSpec, *, strict: bool = True) -> ModelResult:
         fin = by_period.get(period.label, Financials())
         eps_values: dict[str, float] = {}
         for base in spec.share_bases:
+            if period.basis == "actual" and fin.eps is not None:
+                # A reported actual is a historical fact: use the disclosed
+                # per-share figure, not a re-derivation from net profit and a
+                # share count that may have changed during the year.
+                eps_values[base.name] = float(fin.eps)
+                continue
             shares = _effective_shares(spec, period, base.name, forecast_basis)
             if fin.net_profit is None or shares is None:
                 continue
@@ -350,6 +375,7 @@ def run(spec: ModelSpec, *, strict: bool = True) -> ModelResult:
             operating_margin=_margin(fin.operating_profit, fin.revenue),
             eps=eps_values,
             sources=sources.get(period.label, {}),
+            reported_eps=fin.eps,
         )
         rows.append(row)
 
@@ -368,7 +394,12 @@ def run(spec: ModelSpec, *, strict: bool = True) -> ModelResult:
         )
         if not all(a is not None and b is not None and abs(a - b) <= TOL for a, b in tied):
             continue
-        if any(row.label in note and "guidance" in note.lower() for note in spec.warnings):
+        if any(
+            row.label in note
+            and "guidance" in note.lower()
+            and "base_kind" not in note.lower()
+            for note in spec.warnings
+        ):
             continue    # the coincidence is on the record: the report can explain it
         errors.append(
             f"{row.label} forecast equals management guidance on every line (revenue, "
@@ -517,7 +548,12 @@ def run(spec: ModelSpec, *, strict: bool = True) -> ModelResult:
         row = next((candidate for candidate in rows if candidate.label == period.label), None)
         if fin is None or fin.eps is None or row is None:
             continue
-        computed = row.eps.get(basis)
+        shares = _effective_shares(spec, period, basis, forecast_basis)
+        computed = (
+            eps(fin.net_profit, shares, spec.unit)
+            if fin.net_profit is not None and shares
+            else None
+        )
         if computed is None:
             continue
         check = _check(
@@ -525,11 +561,20 @@ def run(spec: ModelSpec, *, strict: bool = True) -> ModelResult:
         )
         checks.append(check)
         if not check.passed:
-            errors.append(
+            message = (
                 f"{period.label} states EPS {fin.eps:g} but net profit {row.net_profit:g} "
                 f"on {basis} ({spec.share_base(basis).shares_m:g}m shares) gives {computed:g}: "
                 "one of the three inputs is wrong"
             )
+            if period.basis == "actual":
+                # A reported actual is a historical fact, not a forecast error.
+                # Keep the model usable, show the reported figure and warn.
+                spec.warnings.append(
+                    f"[REPORTED EPS] {message} The reported diluted EPS is retained "
+                    "as the actual; the computed figure stays for the forecast basis."
+                )
+            else:
+                errors.append(message)
 
     market_caps: dict[str, float] = {}
     pe: dict[str, dict[str, float]] = {}
@@ -759,6 +804,64 @@ def _check(name: str, expected: float, actual: float, unit: str, tol: float = TO
 def _present(fin: Financials) -> list[str]:
     return [m for m in ("revenue", "operating_profit", "ordinary_profit", "net_profit")
             if fin.get(m) is not None]
+
+
+def _check_bridge_base(spec: ModelSpec, bridge, errors: list[str]) -> None:
+    """The declared base kind must match the spec block the base period is in."""
+    kind = str(getattr(bridge, "base_kind", "") or "").strip().upper()
+    if not kind:
+        basis = next(
+            (
+                str(getattr(period, "basis", "") or "").lower()
+                for period in getattr(spec, "periods", []) or []
+                if getattr(period, "label", "") == bridge.base_period
+            ),
+            "",
+        )
+        if basis == "actual":
+            inferred = contracts.BASE_SOURCE_ACTUAL
+        elif basis == "guidance":
+            inferred = contracts.BASE_MANAGEMENT_GUIDANCE
+        elif basis == "forecast":
+            inferred = contracts.BASE_MODEL_FORECAST
+        elif bridge.base_period in (spec.quarterly or {}):
+            inferred = contracts.BASE_LATEST_QUARTER_RUN_RATE
+        else:
+            inferred = contracts.BASE_MODEL_FORECAST
+        bridge.base_kind = inferred
+        _warn(
+            spec,
+            f"{bridge.metric} bridge {bridge.base_period} -> {bridge.target_period}: "
+            f"base_kind was not declared; inferred {inferred} from the spec.",
+        )
+        return
+    if kind not in contracts.BRIDGE_BASE_KINDS:
+        errors.append(
+            f"{bridge.metric} bridge {bridge.base_period} -> {bridge.target_period}: "
+            f"base_kind {kind!r} is not one of {', '.join(contracts.BRIDGE_BASE_KINDS)}"
+        )
+        return
+    block = contracts.base_block(kind)
+    if block == "actuals" and bridge.base_period not in spec.actuals:
+        errors.append(
+            f"{bridge.metric} bridge {bridge.base_period} -> {bridge.target_period}: "
+            f"base_kind is {kind} but {bridge.base_period} is not an actual period"
+        )
+    elif block == "guidance" and bridge.base_period not in spec.guidance:
+        errors.append(
+            f"{bridge.metric} bridge {bridge.base_period} -> {bridge.target_period}: "
+            f"base_kind is {kind} but {bridge.base_period} is not a guidance period"
+        )
+    elif block == "forecast" and bridge.base_period not in spec.forecast:
+        errors.append(
+            f"{bridge.metric} bridge {bridge.base_period} -> {bridge.target_period}: "
+            f"base_kind is {kind} but {bridge.base_period} is not a forecast period"
+        )
+    elif block == "quarterly" and not (spec.quarterly or spec.quarterly_plan):
+        errors.append(
+            f"{bridge.metric} bridge {bridge.base_period} -> {bridge.target_period}: "
+            f"base_kind is {kind} but the spec has no quarterly data"
+        )
 
 
 def _merge(base: Financials | None, extra: Financials) -> Financials:

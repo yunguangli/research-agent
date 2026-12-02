@@ -14,6 +14,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
+from tradingagents.agents.analysts import fundamentals_review
 from tradingagents.agents.analysts.fundamentals_analyst import (
     CORPUS_TOOL_NAMES,
     TOOLS,
@@ -25,6 +26,15 @@ from tradingagents.graph.conditional_logic import ConditionalLogic
 from tradingagents.graph.setup import GraphSetup
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 from tradingagents.reporting import write_report_tree
+
+
+@pytest.fixture(autouse=True)
+def _prompt_only_report_is_complete(monkeypatch):
+    """These tests read the prompt; they do not build a real eight-section report."""
+    monkeypatch.setattr(
+        fundamentals_review, "missing_sections", lambda report: []
+    )
+
 
 PACKAGE = (
     "FUNDAMENTAL MODEL â€” Test Corp (TEST) â€” model 1.0.0\n"
@@ -142,7 +152,7 @@ def test_the_verified_model_is_injected_and_must_not_be_recalculated():
 
 
 def test_every_template_placeholder_is_filled_from_the_run():
-    """The 24-section template is rendered, never shipped with {{…}} intact,
+    """The template is rendered, never shipped with {{…}} intact,
     and the sections that carry the contract reach the model."""
     Recorder.prompts = []
     state = _state(PACKAGE)
@@ -164,7 +174,17 @@ def test_every_template_placeholder_is_filled_from_the_run():
     # the output contract arrived intact
     assert "1. RUNTIME CONTEXT" in prompt
     assert "## 1. Executive conclusion" in prompt
-    assert "## 14. Summary table" in prompt
+    assert "## 2. Actual results" in prompt
+    assert "## 3. Industry and product drivers" in prompt
+    assert "## 4. Forecast and bridges" in prompt
+    assert "## 5. Cash flow and inventory" in prompt
+    assert "## 6. Consensus and variant view" in prompt
+    assert "## 7. Valuation" in prompt
+    assert "## 8. Catalysts, risks" in prompt
+    assert "## 14. Summary table" not in prompt
+    assert "P/E" in prompt and "P/FCF" in prompt
+    assert "FCF = operating cash flow - capital expenditure" in prompt
+    assert "4,000 words" in prompt and "4,500" in prompt
     assert "24. FINAL QUALITY CHECK" in prompt
     # the tools actually bound to this node are the ones listed
     assert "get_fundamentals(" in prompt and "list_research_documents(" in prompt
@@ -763,3 +783,83 @@ def test_a_clean_decision_is_marked_validated():
 
 
 
+
+def test_an_incompatible_model_found_at_audit_time_is_unavailable(monkeypatch, tmp_path):
+    """A spec the audit's provenance check rejects may not publish its numbers."""
+    monkeypatch.setenv("TRADINGAGENTS_RESEARCH_DIR", str(tmp_path))
+    graph = TradingAgentsGraph.__new__(TradingAgentsGraph)
+    graph.config = {"data_cache_dir": str(tmp_path)}
+    monkeypatch.setattr(
+        graph,
+        "report_audit",
+        lambda *a, **k: (
+            "The number audit did not run: no usable research model was available "
+            "(MODEL UNAVAILABLE: the spec at 4062.T.json is incompatible with this run "
+            "(the corpus content changed since the spec was built), and a production "
+            "run may not reuse it)."
+        ),
+    )
+    state = {
+        "trade_date": "2026-11-03",
+        "research_model_source": "reused",
+        "spec_compatibility": "compatible",
+        "research_model_path": "C:/x/4062.T.json",
+        "model_status": "VERIFIED",
+        "operating_model_status": "VERIFIED",
+        "eps_model_status": "VERIFIED",
+        "valuation_status": "VERIFIED",
+    }
+
+    graph.prepare_final_state(state, "4062.T")
+
+    assert state["research_model_source"] == "unavailable"
+    assert state["spec_compatibility"] == "unavailable"
+    assert state["model_status"] == "UNVERIFIED"
+    assert state["publication_status"] == "BLOCKED"
+    assert str(state["final_rating"]).upper() in {"NOT_RATED", "NOT RATED"}
+
+def test_a_production_run_refuses_an_incomplete_corpus(monkeypatch, tmp_path):
+    from tradingagents.graph.trading_graph import _ModelUnavailable
+
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "broken.pdf").write_bytes(b"not a pdf")
+    monkeypatch.setenv("TRADINGAGENTS_RESEARCH_DIR", str(corpus))
+    graph = TradingAgentsGraph.__new__(TradingAgentsGraph)
+    graph.config = {
+        "data_cache_dir": str(tmp_path),
+        "run_purpose": "production",
+    }
+
+    with pytest.raises(_ModelUnavailable, match="CORPUS INCOMPLETE"):
+        graph._research_model("TEST", "2026-11-26")
+
+def test_the_corpus_prompt_asks_for_every_document():
+    Recorder.prompts = []
+    create_fundamentals_analyst(Recorder(), tools=[*TOOLS, *CORPUS_TOOLS])(_state())
+    prompt = _system_prompt(Recorder.prompts[0])
+    assert "read_all_research_documents" in prompt
+    assert "every visible document" in prompt
+
+def test_graph_setup_passes_the_review_llm_to_fundamentals(monkeypatch):
+    seen = {}
+    review_llm = object()
+
+    def fake_create(llm, tools=None, review_llm=None):
+        seen["review_llm"] = review_llm
+        return lambda state: {}
+
+    monkeypatch.setattr(graph_setup_module, "create_fundamentals_analyst", fake_create)
+    monkeypatch.setattr(
+        graph_setup_module,
+        "_analyst_graph",
+        lambda spec, agent, max_tool_rounds, tools=None: agent,
+    )
+    GraphSetup(
+        object(),
+        object(),
+        ConditionalLogic(),
+        max_tool_rounds=5,
+        fundamentals_review_llm=review_llm,
+    ).setup_graph(("fundamentals",))
+    assert seen["review_llm"] is review_llm

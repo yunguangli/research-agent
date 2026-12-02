@@ -113,5 +113,6 @@ def test_default_is_none(monkeypatch):
 @pytest.mark.unit
 def test_env_override_sets_config(monkeypatch):
     config = _config_with_env(monkeypatch, TRADINGAGENTS_MAX_TOKENS="8192")
-    assert config["max_tokens"] == "8192"
+    # Coerced at the overlay, so a count is an int even though the default is None.
+    assert config["max_tokens"] == 8192
     assert _coerce_max_tokens(config["max_tokens"]) == 8192

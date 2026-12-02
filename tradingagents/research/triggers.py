@@ -91,6 +91,57 @@ def _reclassify(trigger, kind: str):
     return trigger
 
 
+_VALUATION_OUTPUTS = (
+    "fair value", "fair_value", "valuation", "target", "price target",
+    "price_target", "band", "p/e", "pe", "multiple", "market cap",
+    "market_cap", "enterprise value", "enterprise_value", "ev",
+)
+
+
+def is_valuation_output(metric: str) -> bool:
+    """A valuation output may describe value, never trigger a rating change."""
+    text = str(metric or "").strip().lower().replace("-", "_")
+    if not text:
+        return False
+    pattern = (
+        r"\b(?:fair value|fair_value|valuation|target|price target|price_target|"
+        r"band|p/e|pe|multiple|market cap|market_cap|enterprise value|"
+        r"enterprise_value|ev)\b"
+    )
+    return bool(re.search(pattern, text))
+
+
+def clean_rating_change_triggers(triggers) -> tuple[list, list]:
+    """Split structured triggers into (kept, rejected-valuation-outputs)."""
+    kept: list = []
+    rejected: list = []
+    for trigger in triggers or []:
+        metric = _get(trigger, "metric") or ""
+        if is_valuation_output(str(metric)):
+            rejected.append(trigger)
+        else:
+            kept.append(trigger)
+    return kept, rejected
+
+
+def validate_rating_change_triggers(triggers) -> list[str]:
+    """Named problems in structured rating-change triggers."""
+    findings: list[str] = []
+    for trigger in triggers or []:
+        metric = str(_get(trigger, "metric") or "").strip()
+        if not metric:
+            findings.append("a rating-change trigger has no metric")
+        elif is_valuation_output(metric):
+            findings.append(
+                f"a valuation output ({metric}) cannot be a rating-change trigger"
+            )
+        if _get(trigger, "threshold") is None:
+            findings.append(
+                f"rating-change trigger {metric or 'unnamed'} has no threshold"
+            )
+    return findings
+
+
 def normalise(forecast, review, thesis, spec) -> tuple[list, list, list, list[str]]:
     """Return the three normalised lists and the findings that explain changes."""
     forecast = list(forecast or [])

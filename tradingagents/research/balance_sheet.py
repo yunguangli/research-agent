@@ -52,10 +52,10 @@ _EXCLUDE = re.compile(
 
 _UNIT = [
     (re.compile(r"million[s]? of yen|百万円", re.I), "JPY_m"),
-    (re.compile(r"thousand[s]? of yen|千円", re.I), "JPY_m"),
+    (re.compile(r"thousand[s]? of yen|千円", re.I), "JPY_k"),
     (re.compile(r"billion[s]? of yen|十億円", re.I), "JPY_bn"),
     (re.compile(r"million[s]? of u\.?s\.? dollars|百万米ドル", re.I), "USD_m"),
-    (re.compile(r"thousand[s]? of u\.?s\.? dollars|千米ドル", re.I), "USD_m"),
+    (re.compile(r"thousand[s]? of u\.?s\.? dollars|千米ドル", re.I), "USD_k"),
 ]
 _CURRENT = re.compile(r"\bcurrent\b|当期|当期末|当中間", re.I)
 _PRIOR = re.compile(r"\bprior\b|previous|前期|前中間", re.I)

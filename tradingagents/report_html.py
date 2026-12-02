@@ -238,6 +238,20 @@ def _run_details(final_state: dict, settings: dict | None) -> list[tuple[str, st
         if reasons:
             value += " - " + "; ".join(str(reason) for reason in reasons)
         details.append(("PUBLICATION_STATUS", escape(value)))
+    for label, key in (
+        ("OPERATING_MODEL_ARITHMETIC", "operating_model_status"),
+        ("MODEL_NODE_MAPPING", "economic_driver_mapping_status"),
+    ):
+        value = str(final_state.get(key) or "").strip()
+        if value:
+            details.append((label, escape(value)))
+    metadata = str(final_state.get("driver_metadata_status") or "").strip()
+    if metadata:
+        gaps = int(final_state.get("driver_metadata_gaps") or 0)
+        details.append((
+            "DRIVER_METADATA",
+            escape(metadata + (f" ({gaps} material gap(s))" if gaps else "")),
+        ))
     if final_state.get("provisional_decision"):
         details.append(("PROVISIONAL_DECISION", escape(
             str(final_state["provisional_decision"])
@@ -276,11 +290,17 @@ def _run_details(final_state: dict, settings: dict | None) -> list[tuple[str, st
             if reasons:
                 value += " - " + "; ".join(str(reason) for reason in reasons)
             details.append((label, escape(value)))
-    if "production_decision_allowed" in final_state:
+    if "production_ready" in final_state:
         details.append((
-            "PRODUCTION_DECISION_ALLOWED",
-            "TRUE" if final_state.get("production_decision_allowed") else "FALSE",
+            "PRODUCTION_READY",
+            "TRUE" if final_state.get("production_ready") else "FALSE",
         ))
+        reasons = final_state.get("production_reasons") or []
+        if reasons:
+            details.append((
+                "PRODUCTION_REASONS",
+                escape("; ".join(str(reason) for reason in reasons)),
+            ))
     if final_state.get("research_price"):
         from tradingagents.research import price_authority
 
@@ -309,6 +329,14 @@ def render_report(ticker: str, final_state: dict, settings: dict | None, parts) 
     )
     if str(final_state.get("publication_status") or "").upper() == "BLOCKED":
         rating = f"{base_rating or 'Not Rated'} (publication blocked)"
+        tone = "review"
+    elif (
+        str(final_state.get("decision_status") or "").upper()
+        == "PUBLISHED_WITH_QUALIFICATION"
+        or str(final_state.get("publication_status") or "").upper()
+        == "OK_WITH_QUALIFICATION"
+    ):
+        rating = f"{base_rating or 'Not Rated'} (PUBLISHED WITH QUALIFICATION)"
         tone = "review"
     elif base_rating and str(final_state.get("model_status") or "").upper() == "UNVERIFIED":
         rating = f"{base_rating} (provisional)"

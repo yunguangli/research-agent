@@ -73,3 +73,26 @@ class TestTool:
             {"symbol": "COF", "curr_date": "2026-05-20"}
         )
         assert "Verified market data snapshot for COF" in out
+
+    def test_an_intraday_session_uses_the_previous_close(self, monkeypatch):
+        """A session that has not closed is not a close for any technical figure."""
+        monkeypatch.setattr(validator, "load_bars", lambda s, d, fill_gaps=True: _sample_ohlcv())
+        monkeypatch.setattr(validator, "session_closed", lambda *a, **k: False)
+        snap = validator.build_verified_market_snapshot("COF", "2026-05-20")
+        assert "Latest trading row used: 2026-05-19" in snap
+        assert "Session status: INTRADAY" in snap
+        assert "current session's bar is excluded" in snap
+
+    def test_a_completed_session_keeps_the_current_row(self, monkeypatch):
+        monkeypatch.setattr(validator, "load_bars", lambda s, d, fill_gaps=True: _sample_ohlcv())
+        monkeypatch.setattr(validator, "session_closed", lambda *a, **k: True)
+        snap = validator.build_verified_market_snapshot("COF", "2026-05-20")
+        assert "Latest trading row used: 2026-05-20" in snap
+        assert "Session status: COMPLETE_OFFICIAL_CLOSE" in snap
+
+    def test_raises_when_only_an_intraday_bar_exists(self, monkeypatch):
+        only_today = _sample_ohlcv().tail(1)
+        monkeypatch.setattr(validator, "load_bars", lambda s, d, fill_gaps=True: only_today)
+        monkeypatch.setattr(validator, "session_closed", lambda *a, **k: False)
+        with pytest.raises(NoMarketDataError):
+            validator.build_verified_market_snapshot("COF", "2026-05-20")

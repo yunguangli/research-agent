@@ -213,6 +213,29 @@ def test_the_analysis_date_close_outranks_the_spec_price(monkeypatch):
     assert resolution.as_of == "2026-11-05"
 
 
+def test_an_open_session_uses_the_last_completed_close(monkeypatch):
+    import tradingagents.dataflows.prices as prices
+    from tradingagents.graph.trading_graph import TradingAgentsGraph
+
+    bars = [
+        {"Date": "2026-11-21", "Open": 98, "High": 101, "Low": 97, "Close": 100, "Volume": 1_000},
+        {"Date": "2026-11-24", "Open": 100, "High": 102, "Low": 99, "Close": 101, "Volume": 1_100},
+        {"Date": "2026-11-25", "Open": 101, "High": 111, "Low": 100, "Close": 110, "Volume": 900},
+    ]
+    monkeypatch.setattr(prices, "last_close", lambda *args, **kwargs: 110.0)
+    monkeypatch.setattr(prices, "last_bars", lambda *args, **kwargs: bars)
+    monkeypatch.setattr(prices, "session_closed", lambda *args, **kwargs: False)
+
+    resolution = TradingAgentsGraph._resolve_price(spec(), "TEST", "2026-11-25", None)
+
+    assert resolution.value == 101.0
+    assert resolution.source == price_authority.VERIFIED_CLOSE
+    assert resolution.as_of == "2026-11-24"
+    assert resolution.session == "LAST_CLOSE"
+    assert resolution.intraday_value == 110.0
+    assert resolution.intraday_as_of == "2026-11-25"
+
+
 def test_an_explicit_price_is_recorded_as_a_user_override(monkeypatch):
     from tradingagents.graph.trading_graph import TradingAgentsGraph
 
@@ -391,20 +414,18 @@ def test_prepare_final_state_withholds_the_rating_when_a_conflict_remains():
     out = graph.prepare_final_state(state, "TEST")
 
     assert out["publication_status"] == "BLOCKED"
-    assert out["final_rating"] == "Not Rated"
-    assert out["decision_status"] == "NOT_RATED"
-    assert out["controlling_fair_value_low"] is None
-    assert out["controlling_fair_value_base"] is None
-    assert out["controlling_fair_value_high"] is None
-    assert out["controlling_fair_value_method"] is None
-    assert out["publication_fair_value_status"] == "NOT_PUBLISHED"
+    assert out["final_rating"] == "HOLD"
+    assert out["decision_status"] == "DIAGNOSTIC_ONLY"
+    assert out["published_decision"] == "NOT_RATED"
+    assert out.get("controlling_fair_value_low") is None
+    assert out.get("publication_fair_value_status") == "DIAGNOSTIC_ONLY"
     assert str(out["decision_integrity"]).startswith("DEGRADED")
     assert out["production_decision_allowed"] is False
     assert out["decision_safety_check"] == "PASS"
-    assert "**Publication blocked**" in out["final_trade_decision"]
+    assert "**Validation warning**" in out["final_trade_decision"]
 
 
-def test_the_blocked_report_carries_no_rating_or_fair_value(tmp_path):
+def test_the_blocked_report_carries_the_analysis_as_diagnostic_evidence(tmp_path):
     from tradingagents.reporting import write_report_tree
 
     state = {
@@ -416,12 +437,15 @@ def test_the_blocked_report_carries_no_rating_or_fair_value(tmp_path):
     path = write_report_tree(state, "TEST", tmp_path, html=False)
     main = path.read_text(encoding="utf-8")
 
-    assert "Publication blocked" in main
+    assert "VALIDATION_STATUS: FAILED" in main
+    assert "DIAGNOSTIC ONLY" in main
     assert "**Rating**: Hold" not in main
-    assert "6,033" not in main
+    assert "**Rating**: NOT RATED" in main
+    assert "6,033" in main
+    assert "PUBLISHED_DECISION: NOT_RATED" in main
 
 
-def test_a_stale_fundamental_summary_is_replaced_by_the_repair_note(tmp_path):
+def test_a_stale_fundamental_summary_keeps_the_original_and_the_repair_note(tmp_path):
     from tradingagents.reporting import write_report_tree
 
     state = {
@@ -439,4 +463,65 @@ def test_a_stale_fundamental_summary_is_replaced_by_the_repair_note(tmp_path):
     main = path.read_text(encoding="utf-8")
 
     assert "Model repair" in main
-    assert "22.5x at 29,485" not in main
+    assert "22.5x at 29,485" in main
+    assert "32,980" in main
+
+
+def _bars(*rows):
+    return [
+        dict(zip(("Date", "Open", "High", "Low", "Close", "Volume"), row, strict=False))
+        for row in rows
+    ]
+
+
+def test_a_complete_session_with_a_second_source_is_a_verified_close():
+    validation = price_authority.validate_session(
+        _bars(
+            ("2026-11-20", 100, 101, 99, 100, 1_000_000),
+            ("2026-11-24", 101, 103, 100, 102, 1_200_000),
+        ),
+        second_source_close=102.0,
+        daily_limit_pct=10.0,
+    )
+    assert validation.verified is True
+    assert validation.status == price_authority.contracts.COMPLETE_OFFICIAL_CLOSE
+
+
+def test_a_zero_volume_print_is_not_a_verified_close():
+    validation = price_authority.validate_session(
+        _bars(
+            ("2026-11-21", 100, 102, 99, 101, 1_100_000),
+            ("2026-11-24", 111, 111, 111, 111, 0),
+        ),
+        second_source_close=111.0,
+    )
+    assert validation.verified is False
+    assert validation.zero_volume is True
+    assert "unreliable" in validation.render()
+
+
+def test_a_close_loses_verified_authority_when_the_session_failed():
+    resolution = price_authority.PriceResolution(
+        value=3_395.0, source=price_authority.VERIFIED_CLOSE
+    )
+    failed = price_authority.PriceValidation(
+        status=price_authority.contracts.INCOMPLETE,
+        reasons=("zero volume",),
+        zero_volume=True,
+    )
+    downgraded = resolution.with_session(failed, session="INTRADAY")
+    assert downgraded.source == price_authority.REPORT_PRICE
+    assert downgraded.verified is False
+    assert "INCOMPLETE" in price_authority.describe(downgraded)
+
+
+def test_a_taiwan_session_is_not_closed_before_the_1330_close():
+    from datetime import UTC, datetime
+
+    from tradingagents.dataflows.prices import session_closed
+
+    before = datetime(2026, 11, 25, 3, 45, tzinfo=UTC)   # 11:45 Taipei
+    after = datetime(2026, 11, 25, 6, 0, tzinfo=UTC)      # 14:00 Taipei
+    assert session_closed("TEST.TW", "2026-11-25", before) is False
+    assert session_closed("TEST.TW", "2026-11-25", after) is True
+    assert session_closed("TEST.TW", "2026-11-24", before) is True

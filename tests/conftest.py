@@ -131,5 +131,7 @@ def _isolate_config():
     import tradingagents.default_config as default_config
 
     config_module._config = copy.deepcopy(default_config.DEFAULT_CONFIG)
+    config_module.reset_vendor_usage()
     yield
     config_module._config = copy.deepcopy(default_config.DEFAULT_CONFIG)
+    config_module.reset_vendor_usage()

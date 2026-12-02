@@ -42,6 +42,14 @@ class TestSymbolMapping:
         assert to_bloomberg("AZN.L") == "AZN LN Equity"
         assert to_bloomberg("0700.HK") == "0700 HK Equity"
 
+    def test_asia_and_europe_suffixes_use_their_own_exchange_codes(self):
+        assert to_bloomberg("6488.TWO") == "6488 TT Equity"
+        assert to_bloomberg("GARAN.IS") == "GARAN TI Equity"
+        assert to_bloomberg("RYA.IR") == "RYA ID Equity"
+        assert to_bloomberg("AOT.BK") == "AOT TB Equity"
+        assert to_bloomberg("ASII.JK") == "ASII IJ Equity"
+        assert to_bloomberg("AIR.NZ") == "AIR NZ Equity"
+
     def test_an_already_bloomberg_key_passes_through(self):
         assert to_bloomberg("5803 JP Equity") == "5803 JP Equity"
 

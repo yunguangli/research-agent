@@ -10,11 +10,13 @@ from tradingagents.agents.context import (
     analyst_judgments_block,
     case_availability,
     case_block,
+    controlling_price_block,
     get_instrument_context_from_state,
     get_language_instruction,
     model_facts_block,
     research_package_block,
     source_facts_block,
+    technical_evidence_block,
 )
 from tradingagents.agents.schemas import ResearchPlan, ResearchPlanMinimal, render_research_plan
 from tradingagents.agents.sizing import gate_sizing, has_exact_size, scrub_sizing
@@ -83,6 +85,8 @@ A forecast that equals guidance or consensus is no forecast differentiation, not
 
 Evaluate a financial claim over the period it is about. Do not rebut a full-year or forward cash-flow claim with a partial-period result unless you reconcile the remaining period explicitly — H1 operating cash flow against full-year capex guidance, for example. Growth is current / prior - 1; incremental margin is (change in operating profit) / (change in revenue). Never present one as the other. If the verified model is unavailable, lower your confidence and do not upgrade the recommendation on unverified valuation: model unavailability never relaxes valuation discipline.
 
+Technical evidence is context for timing, not a valuation input. Relative-momentum items (`tech_excess_return_*`, `tech_beta_adjusted_excess_*`) are cross-sectional context; if they contradict the absolute trend, state both and do not force a single narrative. They never change the fundamental recommendation, fair value or target.
+
 ---
 
 **Debate History:**
@@ -96,7 +100,9 @@ Write these sections, in this order, starting with the recommendation on its own
 - **Rationale**: which arguments decided it
 - **Strategic Actions**: concrete steps for the trader, sized against a standard allocation
 
-{NO_EXTERNAL_TOOLS}""" + EVIDENCE_DISCIPLINE + case_availability(state) + get_language_instruction()
+{NO_EXTERNAL_TOOLS}""" + EVIDENCE_DISCIPLINE + case_availability(state) + \
+            technical_evidence_block(state) + controlling_price_block(state) + \
+            get_language_instruction()
 
         status: dict = {}
         plan = invoke_structured(structured_llm, prompt, "Research Manager", status=status)

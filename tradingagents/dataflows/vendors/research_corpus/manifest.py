@@ -23,6 +23,10 @@ from pathlib import Path
 
 MANIFEST_NAME = "_corpus_manifest.json"
 
+# Extensions the corpus can read. The fingerprint and the scanner must agree:
+# a file the evidence set cannot use must not invalidate a cached report.
+SUPPORTED_SUFFIXES = frozenset({".pdf", ".docx", ".md", ".txt", ".html", ".htm"})
+
 DOC_TYPES = (
     "filing",
     "transcript",
@@ -206,6 +210,27 @@ def _is_report_output(relative_path: str) -> bool:
     )
 
 
+def _iter_corpus_files(
+    root: Path, *, recursive: bool = False, evidence_only: bool = False
+):
+    """Every file the scanner may read, in stable relative-path order.
+
+    ``evidence_only`` drops the run's own report tree: a saved report is an
+    output of the corpus, never evidence for it, so its presence or absence must
+    not invalidate a cache built from the evidence documents.
+    """
+    paths = root.rglob("*") if recursive else root.iterdir()
+    for path in sorted(paths):
+        if not path.is_file() or path.name == MANIFEST_NAME or path.name.startswith("."):
+            continue
+        relative = path.relative_to(root).as_posix()
+        if path.suffix.lower() not in SUPPORTED_SUFFIXES:
+            continue
+        if evidence_only and _is_report_output(relative):
+            continue
+        yield path, relative
+
+
 def classify(name: str) -> tuple[str, list[str]]:
     """Infer the document type from its filename. Filenames are the only signal
     available before extraction, so this is deliberately conservative."""
@@ -367,6 +392,91 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise CorpusError(f"Cannot write corpus manifest {path}: {exc}") from exc
 
 
+FINGERPRINT_VERSION = 1
+
+
+@dataclass
+class CorpusFingerprint:
+    """A content fingerprint of the corpus evidence set.
+
+    The file map is the point: a rename, an addition, a deletion or a byte change
+    alters it. Modification times are deliberately not part of the digest — a
+    copied or re-synced unchanged file must not force a regeneration.
+    """
+
+    root: str
+    ticker: str
+    digest: str
+    files: dict[str, str]
+    overrides_digest: str
+    unreadable: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def diff_files(self, previous: dict[str, str]) -> dict[str, list[str]]:
+        """Added, removed and content-modified paths relative to ``previous``."""
+        current = set(self.files)
+        old = set(previous)
+        return {
+            "added": sorted(current - old),
+            "removed": sorted(old - current),
+            "modified": sorted(
+                path for path in current & old if self.files[path] != previous[path]
+            ),
+        }
+
+
+def corpus_fingerprint(root: str | Path, ticker: str = "") -> CorpusFingerprint:
+    """Hash every evidence file and the manifest's overrides section.
+
+    Top-level supported files only, matching ``scan_corpus``: a subdirectory,
+    a hidden file, an unsupported attachment or the run's own report tree is not
+    part of the evidence set. An unreadable file hashes to ``""`` and is listed
+    in ``unreadable``; when it becomes readable the digest changes.
+    """
+    root = Path(root).expanduser()
+    if not root.is_dir():
+        raise CorpusError(f"Research corpus is not a directory: {root}")
+
+    files: dict[str, str] = {}
+    unreadable: list[str] = []
+    for path, relative in _iter_corpus_files(root, evidence_only=True):
+        content_hash = _sha256(path)
+        files[relative] = content_hash
+        if not content_hash:
+            unreadable.append(relative)
+
+    raw = _read_manifest_raw(root)
+    overrides = raw.get("overrides") if isinstance(raw.get("overrides"), dict) else {}
+    overrides_text = json.dumps(
+        overrides, sort_keys=True, ensure_ascii=False, default=str
+    )
+    overrides_digest = "sha256:" + hashlib.sha256(
+        overrides_text.encode("utf-8")
+    ).hexdigest()
+    payload = {
+        "version": FINGERPRINT_VERSION,
+        "ticker": str(ticker or ""),
+        "files": [[relative, files[relative]] for relative in sorted(files)],
+        "overrides": overrides_digest,
+        "unreadable": sorted(unreadable),
+    }
+    digest = "sha256:" + hashlib.sha256(
+        json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    ).hexdigest()
+    return CorpusFingerprint(
+        root=str(root),
+        ticker=str(ticker or ""),
+        digest=digest,
+        files=files,
+        overrides_digest=overrides_digest,
+        unreadable=unreadable,
+    )
+
+
 def load_manifest(root: Path) -> dict[str, dict]:
     """Load user overrides as ``{relative_path: fields}``.
 
@@ -441,8 +551,14 @@ def scan_corpus(
     *,
     exclude: tuple[str, ...] = (),
     language: str | None = None,
+    recursive: bool = False,
 ) -> list[DocumentRecord]:
     """Walk ``root`` and return one record per supported file.
+
+    ``recursive`` is off by default: a supplied corpus directory is the whole
+    evidence set, and a document in a subdirectory is not silently promoted into
+    it. Callers that deliberately organise a corpus into subfolders pass
+    ``recursive=True``.
 
     ``exclude`` takes glob patterns (matched against the filename or the path
     relative to the root). Use it to keep a reference report out of the evidence
@@ -461,13 +577,7 @@ def scan_corpus(
     # the ids the listing produced.
     ticker = ticker or _manifest_ticker(raw)
     records: list[DocumentRecord] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.name == MANIFEST_NAME or path.name.startswith("."):
-            continue
-        relative = path.relative_to(root).as_posix()
-        if path.suffix.lower() not in {".pdf", ".docx", ".md", ".txt", ".html", ".htm"}:
-            continue
-
+    for path, relative in _iter_corpus_files(root, recursive=recursive):
         override = overrides.get(relative, {})
         doc_type, contains = classify(path.name)
         if "doc_type" not in override and _is_report_output(relative):

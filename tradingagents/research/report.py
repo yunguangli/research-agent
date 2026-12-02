@@ -13,7 +13,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from . import assumptions, kernel, render, valuation as valuation_module
+from . import assumptions, computed, kernel, render, source_claims, valuation as valuation_module
 from .schemas import ModelError, ModelSpec
 
 NARRATIVE_MARKER = "<!-- NARRATIVE PENDING: {section} -->"
@@ -28,7 +28,7 @@ _FAIR_VALUE_RANGE = re.compile(
 )
 
 
-def _net_debt_lines(spec: ModelSpec) -> list[str]:
+def _net_debt_lines(spec: ModelSpec, ebitda_margin: float | None = None) -> list[str]:
     """The balance-sheet inputs behind net debt, and the multiple's provenance.
 
     Net debt is derived from gross debt and cash, so the reader can re-add it.
@@ -47,7 +47,7 @@ def _net_debt_lines(spec: ModelSpec) -> list[str]:
         if debt.minority_treatment.lower() == "included":
             parts.append(f"minorities {render.fmt(debt.minority_interest or 0.0)}")
         lines.append(
-            f"Net debt {render.fmt(debt.value)} {spec.currency}: "
+            f"Net debt {render.fmt(debt.value)} {render.unit_label(spec.unit)}: "
             + ", ".join(parts)
             + "."
         )
@@ -59,8 +59,13 @@ def _net_debt_lines(spec: ModelSpec) -> list[str]:
             label = f"{multiple:g}x ({provenance})"
         else:
             label = f"{multiple:g}x (analyst assumption, not company-reported)"
-        rationale = (spec.valuation.ev_ebitda_multiple_rationale or "").strip()
-        refs = [ref for ref in spec.valuation.ev_ebitda_multiple_refs if ref]
+        rationale = computed.sanitize_ebitda_margin(
+            (spec.valuation.ev_ebitda_multiple_rationale or "").strip(),
+            ebitda_margin,
+        )
+        refs = source_claims.strip_unsupported_refs(
+            rationale, [ref for ref in spec.valuation.ev_ebitda_multiple_refs if ref]
+        )
         detail = ""
         if rationale or refs:
             detail = f": {rationale}" if rationale else ""
@@ -305,26 +310,93 @@ def compact_summary(
             f"EPS {base.name} {row.eps[base.name]:,.1f}" for base in spec.share_bases
             if base.name in row.eps
         ) if include_per_share else ""
+        reported_text = (
+            f"reported EPS {row.reported_eps:,.1f}"
+            if row.basis == "actual" and row.reported_eps is not None
+            else ""
+        )
+        parts = [eps_text] if eps_text else []
+        if reported_text:
+            # An actual period publishes the reported diluted figure. A model
+            # figure on today's share count is a different series; label it or
+            # omit it rather than presenting it as the actual.
+            computed_value = row.eps.get(spec.eps_basis)
+            computed_text = (
+                f"EPS on current share count {computed_value:,.1f}"
+                if computed_value is not None
+                else ""
+            )
+            parts = [reported_text]
+            if computed_text and abs((computed_value or 0.0) - row.reported_eps) > 0.05:
+                parts.append(computed_text)
         lines.append(
             f"- {row.label} ({row.basis}): revenue {render.fmt(row.revenue)}, "
             f"operating profit {render.fmt(row.operating_profit)}, "
             f"margin {render.fmt_pct(row.operating_margin)}, net profit {render.fmt(row.net_profit)}"
-            + (f", {eps_text}" if eps_text else "")
+            + (f", {', '.join(parts)}" if parts else "")
         )
 
     from . import evidence as evidence_module
+    from .metrics import period_metrics, render_metrics
 
     lines.append("")
     lines.append(evidence_module.benchmark_statement(spec))
+    derived = render_metrics(period_metrics(model))
+    if derived:
+        lines.append("")
+        lines.append(
+            "Derived metrics (computed in code; quote these, do not recompute):"
+        )
+        lines.append(derived)
+    facts, _fact_findings = computed.build(model, valuation)
+    if facts:
+        lines.append("")
+        lines.append(computed.render_facts(facts))
+    from .capacity import (
+        render_derived as render_capacity_averages,
+        render_table as render_capacity_table,
+    )
+
+    capacity_table = render_capacity_table(spec)
+    if capacity_table:
+        lines.append("")
+        lines.append(
+            "Capacity schedule (the basis is part of each figure; do not average "
+            "year-end points and call the result an average):"
+        )
+        lines.append(capacity_table)
+        averages = render_capacity_averages(model)
+        if averages:
+            lines.append("")
+            lines.append("Derived capacity averages (by the declared basis rule):")
+            lines.append(averages)
+    elif any(
+        str(getattr(line, "capacity_source", "") or "").strip()
+        for bridge in spec.bridges
+        for line in bridge.lines
+    ):
+        lines.append("")
+        lines.append(
+            "Capacity schedule: NOT ESTABLISHED. A bridge line names a capacity "
+            "source, but no capacity row states its basis; do not quote an average."
+        )
 
     # Guidance is kept as a reference: the model forecasts independently, and
     # the reader (and the debate) must see both numbers with the gap between.
     if spec.guidance:
         lines.append("")
-        lines.append(
-            "Management guidance versus the model (guidance is management's number, kept "
-            "for reference — the model forecasts independently):"
-        )
+        if evidence_module.derived_guidance(spec):
+            lines.append(
+                "Management guidance reference versus the model (the annual guidance row "
+                "is a model-derived construction from reported actuals plus the guided "
+                "quarter, not company-issued annual guidance; the model forecasts "
+                "independently):"
+            )
+        else:
+            lines.append(
+                "Management guidance versus the model (guidance is management's number, kept "
+                "for reference — the model forecasts independently):"
+            )
         lines.append("  Period | Metric | Guidance | Model | Variance")
         for label, guided in spec.guidance.items():
             try:
@@ -393,18 +465,47 @@ def compact_summary(
         if block:
             lines.extend(["", block])
 
+    base_labels = {
+        "SOURCE_ACTUAL": "full-year actual",
+        "MANAGEMENT_GUIDANCE": "management guidance",
+        "MODEL_FORECAST": "model forecast",
+        "LATEST_QUARTER_RUN_RATE": "latest-quarter run-rate",
+        "LTM": "LTM",
+    }
     for bridge in spec.bridges:
         lines.append("")
+        base_label = base_labels.get(
+            str(getattr(bridge, "base_kind", "") or "").upper(),
+            "not declared",
+        )
         lines.append(
             f"{bridge.metric.replace('_', ' ').title()} bridge "
-            f"{bridge.base_period} → {bridge.target_period}: base {bridge.base_value:g}"
+            f"{bridge.base_period} → {bridge.target_period}: base {bridge.base_value:g} "
+            f"(base kind: {base_label})"
         )
         for line in bridge.lines:
             detail = f" [{line.provenance}]"
+            if getattr(line, "residual", False):
+                detail += " [RESIDUAL PLUG]"
             if line.formula:
-                detail += f" ({line.formula})"
+                formula = line.formula
+                if bridge.metric == "operating_profit":
+                    # A line's percentage is that line's flow-through, not the
+                    # total incremental operating margin computed in the table.
+                    formula = re.sub(
+                        r"incremental operating margin",
+                        "volume-leg flow-through",
+                        formula,
+                        flags=re.IGNORECASE,
+                    )
+                detail += f" ({formula})"
             lines.append(f"  {line.value:+g} {line.label}{detail}")
         lines.append(f"  = {bridge.total:g}")
+        if bridge.metric == "operating_profit":
+            lines.append(
+                "  A line's percentage above is that line's flow-through; the "
+                "total incremental operating margin is in the derived metrics table."
+            )
 
     if not include_valuation:
         pass
@@ -471,9 +572,9 @@ def compact_summary(
     ):
         line = (
             f"EV/EBITDA: {valuation.ev_ebitda_multiple:g}x {valuation.ev_period} EBITDA "
-            f"{render.fmt(valuation.ebitda)} = enterprise value "
-            f"{render.fmt(valuation.enterprise_value)}; equity value "
-            f"{render.fmt(valuation.ev_equity_value)} {spec.currency} after net debt"
+            f"{render.fmt(valuation.ebitda)} {render.unit_label(spec.unit)} = enterprise value "
+            f"{render.fmt(valuation.enterprise_value)} {render.unit_label(spec.unit)}; equity value "
+            f"{render.fmt(valuation.ev_equity_value)} {render.unit_label(spec.unit)} after net debt"
         )
         if include_ev_per_share and valuation.ev_per_share is not None:
             line += f"; per share {render.fmt(valuation.ev_per_share, 0)} {spec.currency}"
@@ -483,7 +584,9 @@ def compact_summary(
             f"EV/EBITDA ASSUMPTION_STATUS = {ev_profile.status}. "
             f"{assumptions.wording('VERIFIED', ev_profile)}"
         )
-        lines.extend(_net_debt_lines(spec))
+        lines.extend(_net_debt_lines(
+            spec, ebitda_margin=computed.ebitda_margin_value(model, valuation)
+        ))
     if ev_note:
         lines.append(ev_note)
     if model.warnings:
@@ -545,9 +648,15 @@ def valuation_packet(
     if methods.get("ev_ebitda") == "VERIFIED":
         lines.append(
             f"EV/EBITDA: {valuation.ev_ebitda_multiple:g}x EBITDA "
-            f"{render.fmt(valuation.ebitda)} = enterprise value "
-            f"{render.fmt(valuation.enterprise_value)} {spec.currency}."
+            f"{render.fmt(valuation.ebitda)} {render.unit_label(spec.unit)} = enterprise value "
+            f"{render.fmt(valuation.enterprise_value)} {render.unit_label(spec.unit)}."
         )
+        facts, _fact_findings = computed.build(model, valuation)
+        valuation_facts = [
+            fact for fact in facts if fact.key in {"ebitda_margin", "ev_per_share"}
+        ]
+        if valuation_facts:
+            lines.append(computed.render_facts(valuation_facts))
     else:
         lines.append("EV/EBITDA: UNAVAILABLE.")
     return "\n".join(lines)
@@ -562,6 +671,11 @@ def build_markdown(model: kernel.ModelResult, valuation: valuation_module.Valuat
         parts += ["## Quarterly build", "", render.to_markdown(quarterly), ""]
 
     parts += ["## Annual forecast", "", render.to_markdown(render.annual_table(model)), ""]
+    parts += [
+        "Actual-period EPS is the reported diluted figure; the `EPS model` rows are "
+        "computed on the model's share-count basis and are not reported actuals.",
+        "",
+    ]
     parts += [_bridge_section(model)]
 
     segments = render.segment_table(model)

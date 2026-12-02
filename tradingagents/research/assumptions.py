@@ -12,6 +12,7 @@ for the report. It never changes a number.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, replace
 
 COMPANY_REPORTED = "COMPANY_REPORTED"
@@ -86,6 +87,23 @@ MULTIPLE_LABELS = {
 }
 
 COMPARABILITY = ("SAME_METRIC_SAME_PERIOD_SAME_BASIS", "ADJUSTED", "NOT_COMPARABLE")
+
+_SENTENCE = re.compile(r"(?<=[.!?])\s+")
+# A "verified" adjective applied to a valuation noun, or "is verified" after it.
+_VERIFIED_CLAIM = re.compile(
+    r"\b(?:verified|validated|confirmed)\s+(?:fair\s+value|valuation|target|"
+    r"price\s+target|multiple|earnings)\b"
+    r"|\b(?:fair\s+value|valuation|target|price\s+target|multiple|earnings)\s+"
+    r"(?:is|has\s+been|was)\s+(?:verified|validated|confirmed)\b",
+    re.IGNORECASE,
+)
+# Any disclosure that keeps the verified claim honest: the second axis is stated.
+_QUALIFICATION = re.compile(
+    r"\bassumption|assumed|unsupported|not\s+mechanically\s+verified|not\s+verified|"
+    r"externally\s+estimated|derived\s+from\s+sourced|company[- ]reported|"
+    r"company[- ]guided|analyst\b",
+    re.IGNORECASE,
+)
 
 
 def classify(value) -> str:
@@ -231,6 +249,37 @@ def wording(
     if multiple == DERIVED_FROM_SOURCED_INPUTS:
         return "Mechanically verified; valuation multiple is derived from sourced inputs."
     return "Verified valuation input."
+
+
+def validate_wording(text: str) -> list[str]:
+    """Prose that calls a valuation "verified" without its assumption qualification.
+
+    ``CALCULATION_STATUS`` and ``ASSUMPTION_STATUS`` are independent: a P/E can be
+    mechanically verified and still rest on an analyst-chosen multiple. A sentence
+    that says "verified fair value" and stops there overstates the evidence, so it
+    is a publication blocker. The sentence the report is supposed to publish pairs
+    the two axes ("Mechanically verified; valuation multiple is an analyst
+    assumption"), and that sentence passes.
+
+    Returns one message per offending sentence; empty when the wording is honest.
+    """
+    problems: list[str] = []
+    for sentence in _SENTENCE.split(str(text or "")):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        # Status tokens are machine labels, not prose claims about a valuation.
+        if "CALCULATION_STATUS" in sentence or "ASSUMPTION_STATUS" in sentence:
+            continue
+        if not _VERIFIED_CLAIM.search(sentence):
+            continue
+        if _QUALIFICATION.search(sentence):
+            continue
+        problems.append(
+            'a "verified" valuation claim omits the assumption qualification: '
+            f'"{sentence[:180]}"'
+        )
+    return problems
 
 
 def for_spec(spec, method: str = "pe") -> MethodAssumption:

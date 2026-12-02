@@ -1,4 +1,4 @@
-"""Tests for env-driven CLI behavior (#897, #873).
+﻿"""Tests for env-driven CLI behavior (#897, #873).
 
 The config-layer override (TRADINGAGENTS_* -> DEFAULT_CONFIG) is covered by
 test_env_overrides.py. These tests cover the CLI layer: an env-configured
@@ -145,6 +145,48 @@ class TestReasoningEffortSkippedFromEnv(unittest.TestCase):
         # The reasoning-effort prompt is skipped; the value comes from env config.
         prompt_effort.assert_not_called()
         self.assertEqual(sel["openai_reasoning_effort"], "high")
+
+
+@pytest.mark.unit
+class TestOpenRouterEffortUsesTheNeutralKey(unittest.TestCase):
+    def test_the_answer_reaches_the_key_openrouter_reads(self):
+        env = {"TRADINGAGENTS_REASONING_EFFORT": "high"}
+        fake_cfg = dict(cli_selections.DEFAULT_CONFIG)
+        fake_cfg.update({"reasoning_effort": "high"})
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(cli_selections, "DEFAULT_CONFIG", fake_cfg), \
+             mock.patch.object(cli_selections.updates, "enabled", return_value=False), \
+             mock.patch.object(cli_selections, "get_ticker", return_value="2383.TW"), \
+             mock.patch.object(cli_selections, "get_analysis_date", return_value="2026-12-01"), \
+             mock.patch.object(cli_selections, "select_analysts", return_value=[]), \
+             mock.patch.object(cli_selections, "select_research_depth", return_value=1), \
+             mock.patch.object(cli_selections, "ensure_api_key"), \
+             mock.patch.object(
+                 cli_selections,
+                 "select_llm_provider",
+                 return_value=("openrouter", "https://openrouter.ai/api/v1"),
+             ), \
+             mock.patch.object(cli_selections, "ask_output_language", return_value="English"), \
+             mock.patch.object(
+                 cli_selections,
+                 "select_shallow_thinking_agent",
+                 return_value="x-ai/grok-4.7",
+             ), \
+             mock.patch.object(
+                 cli_selections,
+                 "select_deep_thinking_agent",
+                 return_value="x-ai/grok-4.7",
+             ), \
+             mock.patch.object(cli_selections, "ask_openai_reasoning_effort") as prompt_effort, \
+             mock.patch.object(cli_selections, "ask_decision_horizon", return_value="3-6 months"):
+            sel = cli_selections.get_user_selections()
+
+        # The env value is used without prompting, and lands on the key the
+        # OpenRouter client reads (not the OpenAI-specific one).
+        prompt_effort.assert_not_called()
+        self.assertEqual(sel["reasoning_effort"], "high")
+        self.assertIsNone(sel["openai_reasoning_effort"])
 
 
 if __name__ == "__main__":

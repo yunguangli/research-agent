@@ -21,7 +21,7 @@ from tradingagents.dataflows.vendors.research_corpus import (
     resolve_corpus_root,
 )
 from tradingagents.default_config import DEFAULT_CONFIG
-from tradingagents.llm_clients import create_tier_client, tier_provider
+from tradingagents.llm_clients import create_review_client, create_tier_client, tier_provider
 from tradingagents.memory import TradingMemoryLog, settlement
 from tradingagents.memory.reflection import Reflector
 from tradingagents.reporting import debt_provisional_reason, write_report_tree
@@ -89,6 +89,32 @@ def apply_price_conflict(final_state: dict) -> None:
         final_state["decision_integrity"] = f"{integrity}; {conflict}"
     if final_state.get("decision_status") == "FINAL":
         final_state["decision_status"] = "PROVISIONAL"
+
+
+def downgrade_blocking_corrections(corrections: list[dict]) -> int:
+    """Align the correction ledger with the repair gate's severity decision.
+
+    An extracted ``blocking`` challenge that could not be verified must not
+    withhold the rating, so the gate discloses it as ``material``. The ledger
+    records the same challenges, and leaving them at ``blocking`` made
+    SOURCE_CHECK fail on a defect the gate had already decided was not
+    blocking. Only an unresolved/rejected blocking record is downgraded; an
+    accepted correction is a genuine fix and keeps its severity.
+
+    Returns the number of records changed. Mutates in place so the JSON the
+    ledger is serialised from carries the downgraded severity.
+    """
+    changed = 0
+    for record in corrections or []:
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("severity") or "").lower() != "blocking":
+            continue
+        if str(record.get("status") or "").upper() not in {"PROPOSED", "UNRESOLVED", "REJECTED"}:
+            continue
+        record["severity"] = "material"
+        changed += 1
+    return changed
 
 
 def build_component_status(statuses: dict, *, propagation_ok: bool,
@@ -180,6 +206,14 @@ def _audit_failed(final_state: dict) -> bool:
         return False
     if not isinstance(data, dict) or not data:
         return False
+    if (
+        data.get("documentation_failures")
+        and not data.get("substantive_failures")
+        and not data.get("documentation_blocking")
+    ):
+        # A verified-valuation decision with a documentation gap is qualified,
+        # not failed; the gate publishes it with the gap disclosed.
+        return False
     return not bool(data.get("validation_passed", True))
 
 
@@ -269,8 +303,8 @@ def _cites_superseded(text: str, values: set[float]) -> bool:
 
 
 _SEGMENT_LIMITATION_MARKERS = (
-    "\n\nSEGMENT_RECONCILIATION_STATUS = ",
-    "\n\nSEGMENT_EVIDENCE_SCHEMA_MISSING. ",
+    "SEGMENT_RECONCILIATION_STATUS = ",
+    "SEGMENT_EVIDENCE_SCHEMA_MISSING. ",
 )
 
 
@@ -378,6 +412,12 @@ class TradingAgentsGraph:
         extra = {"callbacks": self.callbacks} if self.callbacks else {}
         self.deep_thinking_llm = create_tier_client(self.config, "deep", **extra).get_llm()
         self.quick_thinking_llm = create_tier_client(self.config, "quick", **extra).get_llm()
+        self.fundamentals_review_llm = None
+        if self.config.get("fundamentals_review_enabled") and any(
+            str(getattr(analyst, "value", analyst)) == "fundamentals"
+            for analyst in selected_analysts
+        ):
+            self.fundamentals_review_llm = create_review_client(self.config, **extra).get_llm()
 
         self.memory_log = TradingMemoryLog(self.config)
 
@@ -398,6 +438,7 @@ class TradingAgentsGraph:
             self.deep_thinking_llm,
             self.conditional_logic,
             max_tool_rounds,
+            fundamentals_review_llm=self.fundamentals_review_llm,
         )
 
         self.propagator = Propagator(
@@ -420,6 +461,7 @@ class TradingAgentsGraph:
         self._spec_created_at = ""
         self._spec_compatibility = ""
         self._spec_compatibility_reason = ""
+        self._corpus_integrity: list[str] = []
         self._basis_names: dict[str, str] = {}
         self._spec_sector = ""
         self._sensitivity_items: list[dict] = []
@@ -592,6 +634,13 @@ class TradingAgentsGraph:
             "deep_think_llm": cfg.get("deep_think_llm"),
             "quick_think_provider": tier_provider(cfg, "quick") if cfg.get("llm_provider") else None,
             "quick_think_llm": cfg.get("quick_think_llm"),
+            "fundamentals_review_enabled": bool(cfg.get("fundamentals_review_enabled")),
+            "fundamentals_review_provider": (
+                cfg.get("fundamentals_review_provider") or tier_provider(cfg, "deep")
+            ) if cfg.get("fundamentals_review_enabled") else None,
+            "fundamentals_review_llm": (
+                cfg.get("fundamentals_review_llm") or cfg.get("deep_think_llm")
+            ) if cfg.get("fundamentals_review_enabled") else None,
             "analysts": list(self.selected_analysts),
             "max_debate_rounds": cfg.get("max_debate_rounds"),
             "max_risk_discuss_rounds": cfg.get("max_risk_discuss_rounds"),
@@ -613,6 +662,12 @@ class TradingAgentsGraph:
         already has an audit or a case table is left alone, so a second save does
         not repair twice.
         """
+        try:
+            from tradingagents.dataflows.config import vendor_usage
+
+            final_state["vendor_usage"] = vendor_usage()
+        except Exception:  # noqa: BLE001 - provenance must not lose the report
+            final_state["vendor_usage"] = {}
         if research_dir_from_env() is None:
             # No corpus, no model: the audit is absent by design, not because a
             # figure passed. Say so, so a missing 1c_audit cannot read as clean.
@@ -632,17 +687,34 @@ class TradingAgentsGraph:
             audit = self.report_audit(final_state, ticker)
             if audit:
                 final_state["report_audit"] = audit
+                lowered = audit.lower()
                 if audit.startswith("The number audit did not run") and (
                     final_state.get("research_model_source") not in {"built", "reused"}
+                    or "incompatible" in lowered
+                    or "corpus content changed" in lowered
                 ):
-                    # The header must carry the same verdict as the audit section.
-                    # A model that was loaded and used keeps its provenance even if
-                    # the later audit could not run: the report still shows its figures.
+                    # The spec was used earlier, but the audit's own provenance
+                    # check now says its corpus changed. A used model is not a
+                    # verified model: withhold the controlling numbers.
                     final_state["research_model_source"] = "unavailable"
                     final_state["spec_compatibility"] = "unavailable"
                     final_state["spec_compatibility_reason"] = (
-                        "no usable research model (see 1c_audit/numbers.md)"
+                        "no usable research model (see 1c_audit/numbers.md): "
+                        + " ".join(audit.split())[:300]
                     )
+                    final_state["model_status"] = "UNVERIFIED"
+        # A blocked state already carries the gate's verdict. A second save must
+        # not recompute the roll-up: recomputing would upgrade a recorded
+        # DEGRADED status to FAILED without new evidence.
+        already_blocked = (
+            str(final_state.get("publication_status") or "").upper() == "BLOCKED"
+            and bool(
+                final_state.get("publication_reasons")
+                or final_state.get("publication_gate_reasons")
+            )
+        )
+        stored_rollup = str(final_state.get("overall_model_status") or "")
+        stored_rollup_reasons = list(final_state.get("overall_model_reasons") or [])
         if not final_state.get("debate_cases"):
             # A state saved before the case list was stored, or one whose list was
             # dropped, can rebuild it from the review transcript: the reviewer
@@ -725,6 +797,34 @@ class TradingAgentsGraph:
             if isinstance(diagnostics, dict) and diagnostics.get("inputs"):
                 diagnostics["provisional"] = debt_provisional
                 final_state["ev_input_diagnostics"] = json.dumps(diagnostics)
+        from tradingagents.research import computed as computed_module
+
+        source_findings = list(getattr(self, "_source_claim_findings", []) or [])
+        computed_findings = list(getattr(self, "_computed_fact_findings", []) or [])
+        facts = list(getattr(self, "_computed_facts", []) or [])
+        if facts:
+            for key in ("final_trade_decision", "investment_plan"):
+                text = str(final_state.get(key) or "")
+                if text:
+                    computed_findings.extend(
+                        computed_module.text_findings(text, facts, location=key)
+                    )
+        seen_computed: set[tuple] = set()
+        unique_computed: list[dict] = []
+        for finding in computed_findings:
+            key = (
+                str(finding.get("metric") or ""),
+                str(finding.get("claimed") or ""),
+                str(finding.get("location") or ""),
+            )
+            if key in seen_computed:
+                continue
+            seen_computed.add(key)
+            unique_computed.append(finding)
+        if getattr(self, "_source_claim_findings", None) is not None:
+            final_state["source_claim_findings"] = json.dumps(source_findings)
+        if getattr(self, "_computed_fact_findings", None) is not None or facts:
+            final_state["computed_fact_findings"] = json.dumps(unique_computed)
         self._apply_decision_integrity(final_state)
         # A superseded conclusion that survives verbatim in the decision is
         # replaced by its repair text; anything the repair could not match is
@@ -789,13 +889,31 @@ class TradingAgentsGraph:
                     statuses["valuation_method_statuses"]
                 )
                 final_state["research_fair_value_verified"] = statuses["valuation_controlling"]
-            final_state["overall_status"] = (
-                "" if final_state.get("model_status") == "VERIFIED"
-                else "Not Rated"
+            try:
+                deterministic = json.loads(
+                    str(final_state.get("deterministic_issues") or "[]")
+                )
+            except ValueError:
+                deterministic = []
+            metadata_gaps = [
+                issue for issue in deterministic
+                if isinstance(issue, dict)
+                and str(issue.get("kind") or "") == "driver_metadata"
+                and str(issue.get("severity") or "") == "material"
+            ]
+            final_state["driver_metadata_status"] = (
+                "MATERIAL_GAPS" if metadata_gaps else "COMPLETE"
             )
+            final_state["driver_metadata_gaps"] = len(metadata_gaps)
+
+            from tradingagents.research import decision_checks as decision_checks_module
+
+            overall, overall_reasons = decision_checks_module.effective_rollup(final_state)
+            final_state["overall_model_status"] = overall
+            final_state["overall_model_reasons"] = overall_reasons
+            provisional_reasons: list[str] = list(overall_reasons)
             if (
                 final_state.get("valuation_status") != status_module.VERIFIED
-                or final_state.get("decision_status") == "PROVISIONAL"
                 or final_state.get("action_status") in {"advisory", "invalidated"}
                 or _audit_failed(final_state)
                 or (
@@ -804,10 +922,32 @@ class TradingAgentsGraph:
                 )
                 or str(final_state.get("run_purpose") or "production").lower() != "production"
             ):
+                provisional_reasons.append("a controlling or process condition is not final")
+            process_degraded = (
+                str(final_state.get("decision_integrity") or "").upper().startswith(
+                    "DEGRADED"
+                )
+                or str(final_state.get("action_status") or "")
+                in {"advisory", "invalidated"}
+            )
+            if overall == decision_checks_module.MODEL_FAILED:
+                final_state["overall_status"] = "Not Rated"
+                final_state["decision_status"] = "NOT_RATED"
+            elif overall == decision_checks_module.QUALIFIED or process_degraded:
+                # A qualification publishes the rating with a visible
+                # qualification; only a failed controlling check withholds it.
+                final_state["overall_status"] = ""
+                final_state["decision_status"] = "PUBLISHED_WITH_QUALIFICATION"
+            elif provisional_reasons:
+                final_state["overall_status"] = ""
                 final_state["decision_status"] = "PROVISIONAL"
             else:
+                final_state["overall_status"] = ""
                 final_state["decision_status"] = "FINAL"
+            final_state["decision_provisional_reasons"] = provisional_reasons
         elif final_state["model_status"] == "UNVERIFIED":
+            final_state["overall_model_status"] = "FAILED"
+            final_state["overall_model_reasons"] = ["the deterministic research model is unavailable"]
             final_state["overall_status"] = "Not Rated"
             final_state["decision_status"] = "NOT_RATED"
         else:   # no deterministic model in this run at all
@@ -818,6 +958,8 @@ class TradingAgentsGraph:
             final_state["sensitivity_model_status"] = ""
             final_state["sensitivity_status"] = ""
             final_state["research_fair_value_verified"] = False
+            final_state["overall_model_status"] = "NOT_APPLICABLE"
+            final_state["overall_model_reasons"] = []
             final_state["overall_status"] = ""
             final_state["decision_status"] = ""
         conflicts = self._detect_conflicts(final_state)
@@ -878,19 +1020,23 @@ class TradingAgentsGraph:
             or str(final_state.get("research_model_source") or "") == "unavailable"
         )
         if unavailable:
-            # A safe fallback: no decision output survives an unavailable model.
-            final_state["final_rating"] = display_decision("NOT_RATED")
-            final_state["overall_status"] = "Not Rated"
-            final_state["decision_status"] = "NOT_RATED"
+            # The report is still published for review. Only the validated
+            # decision is withheld; the PM's provisional rating and fair value
+            # remain visible as diagnostic evidence.
+            final_state["final_rating"] = (
+                provisional_code
+                if provisional_code and provisional_code.upper() not in {"NOT_RATED", "REVIEW"}
+                else display_decision("NOT_RATED")
+            )
+            final_state["overall_status"] = ""
+            final_state["decision_status"] = "DIAGNOSTIC_ONLY"
             final_state["published_decision"] = "NOT_RATED"
-            for key in (
-                "controlling_fair_value_low",
-                "controlling_fair_value_base",
-                "controlling_fair_value_high",
-                "controlling_fair_value_method",
-            ):
-                final_state[key] = None
-            final_state["publication_fair_value_status"] = "NOT_PUBLISHED"
+            final_state["publication_fair_value_status"] = "DIAGNOSTIC_ONLY"
+            final_state["report_status"] = "COMPLETE"
+            final_state["decision_use"] = "DIAGNOSTIC_ONLY"
+            final_state["research_view"] = final_state["final_rating"]
+            final_state["production_ready"] = False
+            final_state["production_reasons"] = ["no usable research model this run"]
             final_state["production_decision_allowed"] = False
             if not str(final_state.get("decision_integrity") or "").startswith("DEGRADED"):
                 final_state["decision_integrity"] = "DEGRADED: no usable model this run"
@@ -928,6 +1074,11 @@ class TradingAgentsGraph:
         final_state["publication_status"] = publication_status
         final_state["publication_reasons"] = publication_reasons
         final_state["publication_qualifications"] = publication_qualifications
+        final_state["decision_usability"] = {
+            "BLOCKED": "NOT_ACTIONABLE",
+            "OK_WITH_QUALIFICATION": "QUALIFIED",
+            "OK": "ACTIONABLE",
+        }.get(publication_status, "UNKNOWN")
         if publication_status == "BLOCKED":
             # A controlling figure disagrees with the accepted model version, or
             # the current evidence did not confirm the requirement. The report may
@@ -939,6 +1090,33 @@ class TradingAgentsGraph:
         from tradingagents.research import decision_checks
 
         final_state.update(decision_checks.assess(final_state))
+        if already_blocked and stored_rollup:
+            # The gate's verdict is final: a second save must not upgrade a
+            # recorded DEGRADED roll-up to FAILED by recomputing it.
+            final_state["overall_model_status"] = stored_rollup
+            final_state["overall_model_reasons"] = stored_rollup_reasons
+        # Two distinct reader-facing labels: the research view may be published
+        # while the production decision is not. A run whose production use is
+        # prohibited must not read as an unqualified published rating.
+        rating = str(final_state.get("final_rating") or "").strip()
+        if not str(final_state.get("research_view") or "").strip():
+            final_state["research_view"] = (
+                display_decision(rating) if rating else "NOT_RATED"
+            )
+        try:
+            from tradingagents import reporting as reporting_module
+
+            for key in (
+                "final_trade_decision",
+                "investment_plan",
+                "trader_investment_plan",
+            ):
+                if final_state.get(key):
+                    final_state[key] = reporting_module._scrub_unverified_labels(
+                        str(final_state[key]), final_state
+                    )
+        except Exception:  # noqa: BLE001 - a wording scrub must not lose the run
+            pass
         try:
             component = json.loads(str(final_state.get("component_status") or "{}"))
         except ValueError:
@@ -953,9 +1131,15 @@ class TradingAgentsGraph:
             if isinstance(resolved_view, dict):
                 ev_method = component.get("ev_ebitda_method")
                 if isinstance(ev_method, dict) and resolved_view.get(
-                    "ev_calculation_status"
+                    "ev_method_status"
                 ):
-                    ev_method["status"] = resolved_view["ev_calculation_status"]
+                    # The method as a whole, never stronger than its weakest
+                    # input: an arithmetic-only VERIFIED sits beside a
+                    # PROVISIONAL equity bridge and must not read as VERIFIED.
+                    ev_method["status"] = resolved_view["ev_method_status"]
+                    ev_method["calculation_status"] = resolved_view.get(
+                        "ev_calculation_status", ""
+                    )
                 comparison = component.get("ev_per_share_comparison")
                 if isinstance(comparison, dict) and resolved_view.get(
                     "per_share_comparison_status"
@@ -984,37 +1168,12 @@ class TradingAgentsGraph:
         """Clear every decision output *before* the safety check runs.
 
         Fail-closed means the published surfaces are empty, not merely annotated.
-        A stale ``controlling_fair_value_*`` left in state would make
-        DECISION_SAFETY_CHECK fail on a report that publishes no fair value at
-        all, which is the opposite of what the check is for.
+        The renderer uses the same helper, so a banner and a status cannot
+        disagree.
         """
-        final_state["final_rating"] = display_decision("NOT_RATED")
-        final_state["overall_status"] = "Not Rated"
-        final_state["decision_status"] = "NOT_RATED"
-        final_state["published_decision"] = "NOT_RATED"
-        for key in (
-            "controlling_fair_value_low",
-            "controlling_fair_value_base",
-            "controlling_fair_value_high",
-        ):
-            final_state[key] = None
-        final_state["controlling_fair_value_method"] = None
-        final_state["publication_fair_value_status"] = "NOT_PUBLISHED"
-        codes = "; ".join(str(reason) for reason in reasons if str(reason).strip())
-        final_state["decision_integrity"] = (
-            "DEGRADED: publication blocked"
-            + (f" — {codes}" if codes else "")
-        )
-        final_state["production_decision_allowed"] = False
-        decision = str(final_state.get("final_trade_decision") or "").strip()
-        note = (
-            "**Publication blocked**: "
-            + (codes or "publication is blocked")
-            + ". No rating or fair value is published until the controlling "
-            "value is reconciled; the full record is in the appendix."
-        )
-        if decision and "**Publication blocked**" not in decision:
-            final_state["final_trade_decision"] = decision + "\n\n" + note
+        from tradingagents.research import decision_checks as decision_checks_module
+
+        decision_checks_module.block_publication(final_state, reasons)
 
     def _publication_status(self, final_state: dict) -> tuple[str, list[str], list[str]]:
         """Whether the report may publish a controlling rating and fair value.
@@ -1111,6 +1270,28 @@ class TradingAgentsGraph:
                     blockers,
                     "the controlling decision presents a figure superseded by the model repair",
                 )
+        # The model roll-up is the single status source: a qualified or degraded
+        # controlling check is a published qualification, never a bare OK.
+        from tradingagents.research import decision_checks as decision_checks_module
+
+        overall, overall_reasons = decision_checks_module.effective_rollup(final_state)
+        if overall == decision_checks_module.MODEL_FAILED:
+            controls = decision_checks_module.failing_controls(final_state)
+            if controls:
+                for check_id, reason in controls:
+                    add(blockers, f"{check_id}: {reason}")
+            else:
+                add(
+                    blockers,
+                    "MODEL_ROLLUP: "
+                    + ("; ".join(overall_reasons) or "a controlling validation failed"),
+                )
+        elif overall in {
+            decision_checks_module.QUALIFIED,
+            decision_checks_module.MODEL_DEGRADED,
+        }:
+            for reason in overall_reasons:
+                add(qualifications, reason)
         if blockers:
             return "BLOCKED", blockers, qualifications
         if qualifications:
@@ -1258,6 +1439,17 @@ class TradingAgentsGraph:
                 "structured output fell back for "
                 + ", ".join(sorted(fallbacks))
             )
+        try:
+            audit_result = json.loads(
+                str(final_state.get("decision_audit_result") or "{}")
+            )
+        except (TypeError, ValueError):
+            audit_result = {}
+        if isinstance(audit_result, dict) and audit_result.get("documentation_failures"):
+            reasons.append(
+                "the decision audit lacks explicit confirmation or invalidation "
+                "conditions in its structured block"
+            )
         no_portfolio = not str(final_state.get("portfolio_context") or "").strip()
         decision = str(final_state.get("final_trade_decision") or "")
         trader = str(final_state.get("trader_investment_plan") or "")
@@ -1277,10 +1469,9 @@ class TradingAgentsGraph:
             reasons.append(
                 "the decision cites a figure superseded by the model repair"
             )
-        if str(final_state.get("trader_status") or "") == "advisory":
+        if str(final_state.get("publication_status") or "").upper() == "BLOCKED":
             reasons.append(
-                "the Trader answered in free text after two schema attempts, so its "
-                "levels and size are advisory"
+                "publication is blocked, so no rating or fair value is published"
             )
         if _feature_enabled("COMPONENT_STATUS_V1") and any(
             str(final_state.get(key) or "").upper() == "INVALID"
@@ -1326,7 +1517,16 @@ class TradingAgentsGraph:
         prepare = getattr(self, "prepare_final_state", None)
         if prepare is not None:
             prepare(final_state, ticker)
-        return write_report_tree(final_state, ticker, save_path, settings=self.run_settings(), html=html)
+        path = write_report_tree(final_state, ticker, save_path, settings=self.run_settings(), html=html)
+        # A render-gate block happens during the write. Persist that final state
+        # so the state log and the report cannot disagree about publication.
+        log_state = getattr(self, "_log_state", None)
+        if log_state is not None and final_state.get("trade_date"):
+            import contextlib
+
+            with contextlib.suppress(Exception):
+                log_state(str(final_state["trade_date"]), final_state)
+        return path
 
     def report_audit(self, final_state, company_name) -> str:
         """Compare the figures in the prose with the model's figures.
@@ -1353,7 +1553,10 @@ class TradingAgentsGraph:
 
         # A forecast presented as company guidance is rewritten before the audit,
         # so the verified sections and the PM decision carry the correct label.
-        for key in ("final_trade_decision", "investment_plan"):
+        # The Fundamentals report is included: it is the section that quotes
+        # guidance most often, and a mislabelled claim there survives into the
+        # investor summary unless the same rewrite runs on it.
+        for key in ("final_trade_decision", "investment_plan", "fundamentals_report"):
             text = str(final_state.get(key) or "")
             if text.strip():
                 rewritten, findings = evidence_module.enforce_forecast_labels(text, model.spec)
@@ -1432,6 +1635,29 @@ class TradingAgentsGraph:
         )
         state["research_package"] = package
         state["research_package_artifact"] = artifact
+        package = str(state.get("research_package") or "")
+        if "Capacity schedule: NOT ESTABLISHED" in package:
+            state["capacity_schedule_status"] = "NOT_ESTABLISHED"
+        elif "Capacity schedule (" in package:
+            state["capacity_schedule_status"] = "ESTABLISHED"
+        else:
+            state["capacity_schedule_status"] = "NOT_REQUIRED"
+        document_titles: dict[str, str] = {}
+        try:
+            from tradingagents.dataflows.vendors.research_corpus import (
+                CorpusStore,
+                research_dir_from_env,
+                resolve_corpus_root,
+            )
+
+            root = research_dir_from_env()
+            if root is not None:
+                store = CorpusStore(resolve_corpus_root(root, company_name), company_name)
+                for record in store.list_documents(str(trade_date) or None):
+                    document_titles[record.document_id] = record.title or record.document_id
+        except Exception:  # noqa: BLE001 - a title map is presentation, not a gate
+            document_titles = {}
+        state["document_titles"] = json.dumps(document_titles, ensure_ascii=False)
         state["source_facts"] = getattr(self, "_source_facts", "")
         state["model_derived_facts"] = package
         state["bridge_arithmetic"] = getattr(self, "_bridge_arithmetic", "[]")
@@ -1444,6 +1670,12 @@ class TradingAgentsGraph:
         state["price_as_of"] = price_resolution.as_of
         state["price_ref"] = price_resolution.ref
         state["price_note"] = price_resolution.note
+        state["price_session"] = price_resolution.session
+        state["price_session_status"] = price_resolution.session_status
+        state["price_session_reasons"] = list(price_resolution.session_reasons)
+        state["intraday_price"] = price_resolution.intraday_value
+        state["intraday_as_of"] = price_resolution.intraday_as_of
+        state["intraday_ref"] = price_resolution.intraday_ref
         state["price_override"] = price_resolution.explicit
         state["price_authority_conflict"] = ""
         state["price_conflict"] = ""
@@ -1478,6 +1710,17 @@ class TradingAgentsGraph:
         low, high = fair_value_range_from_summary(package)
         state["research_fair_value_low"] = low
         state["research_fair_value_high"] = high
+        try:
+            from tradingagents.research.report import load_spec
+
+            _spec_for_units = load_spec(spec_path) if spec_path else None
+            state["research_unit"] = str(getattr(_spec_for_units, "unit", "") or "")
+            state["research_currency"] = str(
+                getattr(_spec_for_units, "currency", "") or ""
+            )
+        except Exception:  # noqa: BLE001 - units are display, not a control
+            state["research_unit"] = ""
+            state["research_currency"] = ""
         try:
             from tradingagents.research.evidence import benchmark_statement
             from tradingagents.research.report import load_spec
@@ -1577,6 +1820,9 @@ class TradingAgentsGraph:
         state["unresolved_blocking"] = 0
         state["unresolved_material"] = 0
         state["sensitivity_table"] = getattr(self, "_sensitivity_table", "")
+        state["sensitivity_items"] = json.dumps(
+            getattr(self, "_sensitivity_items", []) or []
+        )
         state["component_status"] = json.dumps(
             getattr(self, "_component_status", {}) or {}
         )
@@ -1592,17 +1838,38 @@ class TradingAgentsGraph:
         state["controlling_fair_value_low"] = None
         state["controlling_fair_value_base"] = None
         state["controlling_fair_value_high"] = None
+        state["valuation_multiple_base"] = getattr(
+            self, "_valuation_multiple_base", 0.0
+        )
         source = getattr(self, "_spec_source", "") or ""
         state["research_model_source"] = source
         state["research_model_created_at"] = getattr(self, "_spec_created_at", "") or ""
+        state["research_model_as_of"] = getattr(self, "_spec_as_of", "") or ""
+        state["corpus_newest_source"] = getattr(self, "_corpus_newest_source", "") or ""
+        integrity = list(getattr(self, "_corpus_integrity", []) or [])
+        corpus_configured = research_dir_from_env() is not None
+        state["corpus_integrity_status"] = (
+            ("INCOMPLETE" if integrity else "COMPLETE") if corpus_configured else ""
+        )
+        state["corpus_integrity_issues"] = json.dumps(integrity)
         state["stale_model_path"] = ""
         state["stale_model_package"] = ""
         if package and not spec_path:
-            # Keep the previous spec for comparison only; it must not drive the
-            # rating, valuation or transaction of a run that could not use it.
-            stale_path, stale_package = self._stale_model_reference(company_name, trade_date)
-            state["stale_model_path"] = stale_path
-            state["stale_model_package"] = stale_package
+            # A production run uses the current corpus only; an older spec is not
+            # a fallback and is not referenced. Diagnostic runs may keep it for
+            # comparison in the appendix.
+            production = (
+                str((getattr(self, "config", None) or {}).get("run_purpose") or "production")
+                .strip()
+                .lower()
+                == "production"
+            )
+            if not production:
+                stale_path, stale_package = self._stale_model_reference(
+                    company_name, trade_date
+                )
+                state["stale_model_path"] = stale_path
+                state["stale_model_package"] = stale_package
         state["spec_compatibility"] = (
             "not_applicable" if source == "built" else ("unknown" if spec_path else "")
         )
@@ -1679,6 +1946,8 @@ class TradingAgentsGraph:
         self._assumption_status = ""
         self._assumption_detail = ""
         self._valuation_wording = ""
+        self._computed_facts = []
+        self._computed_fact_findings = []
         self._segment_status = None
         self._segment_table = ""
         self._source_facts = ""
@@ -1724,6 +1993,12 @@ class TradingAgentsGraph:
                 currency=str(getattr(model.spec, "currency", "") or ""),
             )
 
+        from tradingagents.research import computed as computed_module
+
+        self._computed_facts, self._computed_fact_findings = computed_module.build(
+            model, valuation
+        )
+
         eps_ok, _eps_reason = capital.eps_basis_ready(model.spec, valuation.period)
         cap_ok, _cap_reason = capital.market_cap_ready(model.spec)
         equity_ok, _equity_reason = capital.equity_basis_ready(model.spec)
@@ -1744,6 +2019,9 @@ class TradingAgentsGraph:
         )
         table = sensitivity.render(items)
         basis = basis_report(model.spec)
+        self._valuation_multiple_base = float(
+            getattr(valuation, "multiple_base", 0.0) or 0.0
+        )
         diagnostics = self._ev_diagnostics(model.spec, valuation.period, company_name,
                                            trade_date)
         if capital.unsettled_convertibles(model.spec):
@@ -1781,7 +2059,9 @@ class TradingAgentsGraph:
             propagation_ok=propagation_ok,
             controlling_propagation_ok=controlling_ok,
             has_band=(
-                valuation.fair_value_low is not None and valuation.fair_value_high is not None
+                valuation.eps_available
+                and valuation.fair_value_low is not None
+                and valuation.fair_value_high is not None
             ),
             sensitivity_count=len(items),
             price=valuation.price,
@@ -1790,7 +2070,14 @@ class TradingAgentsGraph:
                 model.spec.net_debt is not None
                 and model.spec.net_debt.components_verified()
             ),
-            ev_ebitda_multiple=model.spec.valuation.ev_ebitda_multiple,
+            ev_ebitda_multiple=(
+                None
+                if capital.unsettled_convertibles(model.spec)
+                and capital.valuation_mode(
+                    model.spec, model.spec.valuation.price
+                ) == "unknown"
+                else model.spec.valuation.ev_ebitda_multiple
+            ),
             capital_verified=capital.validated(model.spec, valuation.period)[0],
             eps_basis_quality=diluted_kind(model.spec),
             ev_inputs_ready=diagnostics.get("status") == "EXTRACTED",
@@ -1954,6 +2241,38 @@ class TradingAgentsGraph:
             raise _ModelUnavailable("No research corpus is configured for this run.")
 
         corpus = resolve_corpus_root(root, company_name)
+        config = getattr(self, "config", None) or {}
+        purpose = str(config.get("run_purpose") or "production").strip().lower()
+        store = None
+        try:
+            from tradingagents.dataflows.vendors.research_corpus import CorpusStore
+
+            store = CorpusStore(corpus, company_name)
+            self._corpus_store = store
+            if allow_build:
+                integrity = store.integrity_issues(trade_date)
+                if not store.list_documents(trade_date):
+                    integrity.append("no evidence documents are visible for this corpus")
+                self._corpus_integrity = integrity
+                if purpose == "production" and integrity:
+                    raise _ModelUnavailable(
+                        "CORPUS INCOMPLETE: the current corpus cannot be read completely ("
+                        + "; ".join(integrity[:5])
+                        + ("..." if len(integrity) > 5 else "")
+                        + "). The model is not built or reused from a partial corpus."
+                    )
+        except _ModelUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a scan failure is a data failure, not a crash
+            self._corpus_store = None
+            if allow_build:
+                self._corpus_integrity = [f"corpus scan failed: {exc}"]
+                if purpose == "production":
+                    raise _ModelUnavailable(
+                        "CORPUS INCOMPLETE: the current corpus cannot be read completely ("
+                        + f"corpus scan failed: {exc}"
+                        + "). The model is not built or reused from a partial corpus."
+                    ) from exc
         candidates = [Path(spec_hint)] if spec_hint else []
         shared = _configured_spec(company_name)
         if shared is not None:
@@ -1968,14 +2287,14 @@ class TradingAgentsGraph:
         if spec_path is None and not allow_build:
             raise _ModelUnavailable("No model spec is available to audit against.")
         rebuilt = spec_path is None or rebuild
-        config = getattr(self, "config", None) or {}
-        purpose = str(config.get("run_purpose") or "production").strip().lower()
 
         from tradingagents.research import kernel, provenance, report as research_report, valuation
         from tradingagents.research.schemas import ModelError
 
         compatibility, compatibility_reason = provenance.NOT_APPLICABLE, "built for this run"
         if not rebuilt:
+            # The corpus was scanned by the completeness check above; the
+            # manifest is current and provenance can compare against it.
             # Identity is read from the spec itself; an unreadable file is
             # reported by the load below, with the same message as before.
             try:
@@ -2033,7 +2352,35 @@ class TradingAgentsGraph:
             compatibility_reason = "built for this run"
 
         try:
+            self._spec_as_of = provenance.model_as_of(spec_path)
+            self._corpus_newest_source = provenance.newest_source_date(corpus)
+        except Exception:  # noqa: BLE001 - a header date must not break the run
+            self._spec_as_of = ""
+            self._corpus_newest_source = ""
+
+        try:
             spec = research_report.load_spec(spec_path)
+            try:
+                from tradingagents.research import vendor_facts
+
+                vendor_facts.attach_reported_eps(
+                    spec,
+                    vendor_facts.fetch_annual(company_name, unit=spec.unit),
+                    str(trade_date or ""),
+                )
+            except Exception as exc:  # noqa: BLE001 - a fallback disclosure is optional
+                logger.info("No vendor EPS for %s: %s", company_name, exc)
+            try:
+                from tradingagents.research import vendor_facts
+
+                vendor_shares = vendor_facts.fetch_shares_outstanding(
+                    company_name, str(trade_date or "")
+                )
+                vendor_facts.attach_vendor_shares(
+                    spec, vendor_shares, str(trade_date or "")
+                )
+            except Exception as exc:  # noqa: BLE001 - the corpus count is the fallback
+                logger.info("No vendor share count for %s: %s", company_name, exc)
             resolved = self._resolve_price(
                 spec, company_name, trade_date, price, resolution=resolution
             )
@@ -2042,10 +2389,29 @@ class TradingAgentsGraph:
                 spec.valuation.price_source = resolved.source
                 spec.valuation.price_as_of = resolved.as_of
                 spec.valuation.price_ref = resolved.ref
+                spec.valuation.price_session = resolved.session
+                spec.valuation.price_session_status = resolved.session_status
             note = resolved.note
             if note and note not in spec.warnings:   # a reload must not stack the note
                 spec.warnings.append(note)
             model = kernel.run(spec, strict=purpose != "replay")
+            try:
+                from tradingagents.research import source_claims
+
+                self._source_claim_findings = source_claims.check_spec(
+                    spec, store, str(trade_date or "")
+                )
+            except Exception as exc:  # noqa: BLE001 - a source probe must not end the run
+                logger.warning("Source-claim check could not run for %s: %s", company_name, exc)
+                self._source_claim_findings = [{
+                    "check_id": "SOURCE_CLAIM",
+                    "component": "source",
+                    "controlling": False,
+                    "status": "UNVERIFIED",
+                    "reason": f"source-claim check could not run: {exc}",
+                    "item_ids": [],
+                    "affected_fields": [],
+                }]
             if allow_build:
                 # Provenance for the report: built now, or loaded from a file
                 # with a dependency verdict.
@@ -2312,18 +2678,80 @@ class TradingAgentsGraph:
             )
 
         if trade_date:
-            from tradingagents.dataflows.prices import last_close
+            from tradingagents.dataflows.prices import (
+                last_bars,
+                last_close,
+                last_completed_bar,
+                session_closed,
+            )
 
-            market = last_close(spec.ticker or company_name, str(trade_date))
+            symbol = spec.ticker or company_name
+            market = last_close(symbol, str(trade_date))
             if market:
+                closed = session_closed(symbol, str(trade_date))
+                bars = last_bars(symbol, str(trade_date))
+                if closed is False:
+                    completed = last_completed_bar(bars, str(trade_date))
+                    if completed:
+                        completed_value = float(completed.get("Close") or 0) or market
+                        completed_as_of = str(completed.get("Date") or "")[:10]
+                        completed_slice = [
+                            bar for bar in bars
+                            if str(bar.get("Date") or "")[:10] <= completed_as_of
+                        ]
+                        validation = pa.validate_session(
+                            completed_slice, session_closed=True
+                        )
+                        intraday = bars[-1] if bars else None
+                        intraday_value = None
+                        intraday_as_of = ""
+                        if intraday is not None:
+                            try:
+                                intraday_value = float(intraday.get("Close") or 0) or None
+                            except (TypeError, ValueError):
+                                intraday_value = None
+                            intraday_as_of = str(intraday.get("Date") or "")[:10]
+                        note = (
+                            f"The exchange session had not closed when this run priced "
+                            f"the valuation; the valuation uses the last completed close "
+                            f"of {completed_value:,.0f} {spec.currency} "
+                            f"({completed_as_of}). The intraday print of "
+                            f"{intraday_value:,.0f} is timing evidence only."
+                            if intraday_value else
+                            f"The exchange session had not closed; the valuation uses the "
+                            f"last completed close of {completed_value:,.0f} "
+                            f"{spec.currency} ({completed_as_of})."
+                        )
+                        return _make(
+                            completed_value, pa.VERIFIED_CLOSE, completed_as_of,
+                            "last completed close", note,
+                        ).with_session(validation, session="LAST_CLOSE").with_intraday(
+                            intraday_value, intraday_as_of, "intraday print"
+                        )
+                validation = pa.validate_session(bars, session_closed=closed)
+                session = (
+                    "CLOSED" if closed is True
+                    else "INTRADAY" if closed is False
+                    else ""
+                )
                 note = ""
                 if spec_price and abs(market - spec_price) / spec_price > 0.005:
+                    label = "intraday price" if closed is False else "close"
                     note = (
-                        f"Share price updated to the {trade_date} close ({market:,.0f} "
+                        f"Share price updated to the {trade_date} {label} ({market:,.0f} "
                         f"{spec.currency}) from the spec's {spec_price:,.0f}."
                     )
-                return _make(market, pa.VERIFIED_CLOSE, str(trade_date), "analysis-date close",
-                             note)
+                ref = "analysis-date close"
+                if closed is False:
+                    ref = "intraday print"
+                    note = (
+                        (note + " " if note else "")
+                        + "The exchange session had not closed when this run priced the "
+                        "valuation; the value is an intraday print, not a verified close."
+                    )
+                return _make(
+                    market, pa.VERIFIED_CLOSE, str(trade_date), ref, note
+                ).with_session(validation, session=session)
             if stored.value and stored.source:
                 fallback = _stored_fallback(stored)
                 if not fallback.note:
@@ -2581,7 +3009,13 @@ class TradingAgentsGraph:
             # No Fundamentals analyst in this run: current segment evidence is
             # unavailable and cannot be retried. The run stays available for
             # diagnostics, but the missing evidence blocks publication.
-            selected = [str(item) for item in (state.get("analysts") or [])]
+            # Read the run's selection from the graph, never from state: the
+            # selection is not a declared state channel, so a state lookup is
+            # always empty and every blank report was labelled "no analyst".
+            selected = [
+                str(getattr(item, "value", item))
+                for item in getattr(self, "selected_analysts", ())
+            ]
             missing_reason = (
                 "no_fundamentals_analyst"
                 if "fundamentals" not in selected
@@ -2670,6 +3104,10 @@ class TradingAgentsGraph:
                 unresolved_blocking,
                 "; ".join(c.challenge_type for c in unresolved if c.severity == "blocking"),
             )
+            # Keep the ledger in step with the counts: SOURCE_CHECK reads the
+            # serialised records, so a record still marked "blocking" would fail
+            # the check on a defect the gate already decided must not withhold.
+            downgrade_blocking_corrections(corrections)
             unresolved_material += unresolved_blocking
             unresolved_blocking = 0
         if not verified:
@@ -2722,7 +3160,6 @@ class TradingAgentsGraph:
                 **base_updates,
             }
 
-        valuation = valuation_mod.value(result)
         accepted_price = next(
             (
                 challenge for challenge in verified
@@ -2730,6 +3167,19 @@ class TradingAgentsGraph:
             ),
             None,
         )
+        # One price object per run: the repair may write a new spec, but it must
+        # not replace the run's verified close with the spec's older stored
+        # price. A verified price challenge is the only exception.
+        if (
+            accepted_price is None
+            and current_price is not None
+            and current_price.value
+        ):
+            repaired.valuation.price = current_price.value
+            repaired.valuation.price_source = current_price.source
+            repaired.valuation.price_as_of = current_price.as_of
+            repaired.valuation.price_ref = current_price.ref
+        valuation = valuation_mod.value(result)
         if accepted_price is not None:
             source = str(accepted_price.source_class or "").strip().upper()
             if source not in price_authority_module.SOURCES:
@@ -2901,6 +3351,8 @@ class TradingAgentsGraph:
             ),
             "valuation_packet": research_report.valuation_packet(result, valuation, statuses),
             "research_price": valuation.price,
+            "research_unit": str(getattr(spec, "unit", "") or ""),
+            "research_currency": str(getattr(spec, "currency", "") or ""),
             "price_source": repaired.valuation.price_source,
             "price_as_of": repaired.valuation.price_as_of,
             "price_ref": repaired.valuation.price_ref,
@@ -2951,6 +3403,7 @@ class TradingAgentsGraph:
                 mapping["failed_driver_mapping_ids"]
             ),
             "sensitivity_table": table,
+            "sensitivity_items": json.dumps([item.to_dict() for item in items]),
             "sensitivity_ids": json.dumps([
                 item.sensitivity_id for item in items if item.decision_eligible
             ]),
@@ -3301,6 +3754,9 @@ class TradingAgentsGraph:
             "sentiment_report": final_state["sentiment_report"],
             "news_report": final_state["news_report"],
             "fundamentals_report": final_state["fundamentals_report"],
+            "fundamentals_cache_status": final_state.get("fundamentals_cache_status", ""),
+            "fundamentals_review_status": final_state.get("fundamentals_review_status", ""),
+            "fundamentals_review_model": final_state.get("fundamentals_review_model", ""),
             "investment_debate_state": {
                 "bull_history": final_state["investment_debate_state"]["bull_history"],
                 "bear_history": final_state["investment_debate_state"]["bear_history"],
@@ -3338,16 +3794,131 @@ class TradingAgentsGraph:
             "research_package": final_state.get("research_package", ""),
             "research_package_artifact": final_state.get("research_package_artifact", ""),
             "research_price": final_state.get("research_price"),
+            "research_unit": final_state.get("research_unit", ""),
+            "research_currency": final_state.get("research_currency", ""),
+            "research_fair_value_low": final_state.get("research_fair_value_low"),
+            "research_fair_value_high": final_state.get("research_fair_value_high"),
+            "capacity_schedule_status": final_state.get("capacity_schedule_status", ""),
+            "model_status": final_state.get("model_status", ""),
+            "document_titles": final_state.get("document_titles", ""),
+            "decision_triggers": final_state.get("decision_triggers", ""),
             "research_model_path": final_state.get("research_model_path", ""),
             "stale_model_path": final_state.get("stale_model_path", ""),
             "report_audit": final_state.get("report_audit", ""),
             "case_table": final_state.get("case_table", ""),
             "decision_horizon": final_state.get("decision_horizon", ""),
             "decision_integrity": final_state.get("decision_integrity", ""),
+            "decision_audit_result": final_state.get("decision_audit_result", ""),
+            "decision_basis": final_state.get("decision_basis", ""),
+            "decisive_sensitivity_id": final_state.get("decisive_sensitivity_id", ""),
+            "operating_model_status": final_state.get("operating_model_status", ""),
+            "eps_model_status": final_state.get("eps_model_status", ""),
+            "eps_basis_quality": final_state.get("eps_basis_quality", ""),
+            "valuation_status": final_state.get("valuation_status", ""),
+            "calculation_status": final_state.get("calculation_status", ""),
+            "sensitivity_model_status": final_state.get("sensitivity_model_status", ""),
+            "model_node_sensitivity_status": final_state.get(
+                "model_node_sensitivity_status", ""
+            ),
+            "ev_per_share_status": final_state.get("ev_per_share_status", ""),
+            "research_fair_value_verified": final_state.get("research_fair_value_verified"),
+            "controlling_fair_value_low": final_state.get("controlling_fair_value_low"),
+            "controlling_fair_value_base": final_state.get("controlling_fair_value_base"),
+            "controlling_fair_value_high": final_state.get("controlling_fair_value_high"),
+            "valuation_multiple_base": final_state.get("valuation_multiple_base", 0.0),
+            "controlling_valuation_method": final_state.get("controlling_valuation_method", ""),
+            "controlling_valuation_conflict": final_state.get(
+                "controlling_valuation_conflict", ""
+            ),
+            "ev_decision_use": final_state.get("ev_decision_use", ""),
+            "segment_reconciliation_controlling": final_state.get(
+                "segment_reconciliation_controlling", False
+            ),
+            "segment_evidence_schema_missing": final_state.get(
+                "segment_evidence_schema_missing", False
+            ),
+            "deterministic_checks_executed": final_state.get(
+                "deterministic_checks_executed", False
+            ),
+            "price_conflict": final_state.get("price_conflict", ""),
+            "price_authority_conflict": final_state.get("price_authority_conflict", ""),
+            "price_override": final_state.get("price_override", False),
+            "unresolved_blocking": final_state.get("unresolved_blocking", 0),
+            "unresolved_material": final_state.get("unresolved_material", 0),
+            "published_decision": final_state.get("published_decision"),
+            "provisional_decision": final_state.get("provisional_decision"),
+            "decision_status": final_state.get("decision_status"),
+            "price_source": final_state.get("price_source"),
+            "price_as_of": final_state.get("price_as_of"),
+            "price_ref": final_state.get("price_ref"),
+            "price_session": final_state.get("price_session"),
+            "price_session_status": final_state.get("price_session_status"),
+            "price_session_reasons": final_state.get("price_session_reasons", []),
+            "price_note": final_state.get("price_note", ""),
+            "intraday_price": final_state.get("intraday_price"),
+            "intraday_as_of": final_state.get("intraday_as_of", ""),
+            "intraday_ref": final_state.get("intraday_ref", ""),
+            "overall_model_status": final_state.get("overall_model_status", ""),
+            "overall_model_reasons": final_state.get("overall_model_reasons", []),
+            "verified_label_allowed": final_state.get("verified_label_allowed"),
+            "research_view": final_state.get("research_view", ""),
+            "production_ready": final_state.get("production_ready"),
+            "production_reasons": final_state.get("production_reasons", []),
+            "non_controlling_fallbacks": final_state.get("non_controlling_fallbacks", []),
+            "publication_status": final_state.get("publication_status", ""),
+            "publication_reasons": final_state.get("publication_reasons", []),
+            "publication_qualifications": final_state.get("publication_qualifications", []),
+            "decision_usability": final_state.get("decision_usability", ""),
+            "source_claim_findings": final_state.get("source_claim_findings", ""),
+            "computed_fact_findings": final_state.get("computed_fact_findings", ""),
+            "vendor_usage": final_state.get("vendor_usage", {}),
+            "decision_safety_check": final_state.get("decision_safety_check", ""),
+            "decision_process_check": final_state.get("decision_process_check", ""),
+            "production_decision_allowed": final_state.get("production_decision_allowed"),
+            "verification_status": final_state.get("verification_status", ""),
+            "verification_checks": final_state.get("verification_checks", ""),
+            "active_model_version": final_state.get("active_model_version", ""),
+            "decision_model_version": final_state.get("decision_model_version", ""),
+            "trader_status": final_state.get("trader_status", ""),
+            "action_status": final_state.get("action_status", ""),
+            "component_status": final_state.get("component_status", ""),
+            "resolved_status": final_state.get("resolved_status", ""),
+            "sensitivity_items": final_state.get("sensitivity_items", ""),
+            "sensitivity_table": final_state.get("sensitivity_table", ""),
+            "sensitivity_ids": final_state.get("sensitivity_ids", ""),
+            "sensitivity_alias_map": final_state.get("sensitivity_alias_map", ""),
+            "sensitivity_gaps": final_state.get("sensitivity_gaps", ""),
+            "technical_evidence": final_state.get("technical_evidence", ""),
+            "segment_evidence": final_state.get("segment_evidence", ""),
+            "segment_reconciliation_status": final_state.get("segment_reconciliation_status", ""),
+            "segment_reconciliation_detail": final_state.get("segment_reconciliation_detail", ""),
+            "segment_build_type": final_state.get("segment_build_type", ""),
+            "bottom_up_claim_allowed": final_state.get("bottom_up_claim_allowed"),
+            "operating_model_confidence": final_state.get("operating_model_confidence", ""),
+            "operating_model_arithmetic": final_state.get("operating_model_status", ""),
+            "economic_driver_mapping_status": final_state.get("economic_driver_mapping_status", ""),
+            "model_node_mapping": final_state.get("economic_driver_mapping_status", ""),
+            "driver_metadata_status": final_state.get("driver_metadata_status", ""),
+            "driver_metadata_gaps": final_state.get("driver_metadata_gaps", 0),
+            "failed_driver_mappings": final_state.get("failed_driver_mappings", 0),
+            "valuation_method_statuses": final_state.get("valuation_method_statuses", ""),
+            "assumption_status": final_state.get("assumption_status", ""),
+            "valuation_wording": final_state.get("valuation_wording", ""),
+            "ev_input_diagnostics": final_state.get("ev_input_diagnostics", ""),
+            "model_challenges": final_state.get("model_challenges", ""),
+            "model_repair_log": final_state.get("model_repair_log", ""),
+            "model_repair_addendum": final_state.get("model_repair_addendum", ""),
+            "model_corrections": final_state.get("model_corrections", ""),
+            "blocking_issue": final_state.get("blocking_issue", ""),
+            "deterministic_issues": final_state.get("deterministic_issues", ""),
             "research_rounds_used": final_state.get("research_rounds_used"),
             "risk_rounds_used": final_state.get("risk_rounds_used"),
             "research_model_source": final_state.get("research_model_source", ""),
             "research_model_created_at": final_state.get("research_model_created_at", ""),
+            "research_model_as_of": final_state.get("research_model_as_of", ""),
+            "corpus_newest_source": final_state.get("corpus_newest_source", ""),
+            "corpus_integrity_status": final_state.get("corpus_integrity_status", ""),
+            "corpus_integrity_issues": final_state.get("corpus_integrity_issues", ""),
             "spec_compatibility": final_state.get("spec_compatibility", ""),
             "spec_compatibility_reason": final_state.get("spec_compatibility_reason", ""),
             "structured_fallbacks": final_state.get("structured_fallbacks", {}),

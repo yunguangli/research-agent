@@ -1,4 +1,4 @@
-"""Unattended CLI runs: flags answer the per-run questions, and a run with no
+﻿"""Unattended CLI runs: flags answer the per-run questions, and a run with no
 terminal stops up front, naming what to set, instead of waiting on a prompt."""
 
 import datetime
@@ -18,7 +18,8 @@ UNATTENDED_ENV = {
     # Optional step, answered by env like the rest: unattended runs never prompt.
     "TRADINGAGENTS_DECISION_HORIZON": "3-6 months",
 }
-FLAGS = {"ticker": "NVDA", "date": "2026-09-23", "analysts": "market,news", "save": True, "show": False}
+FLAGS = {"ticker": "NVDA", "date": "2026-09-23", "analysts": "market,news",
+         "save": True, "show": False}
 
 
 @pytest.mark.unit
@@ -177,7 +178,15 @@ def test_the_command_passes_its_flags_to_the_run(monkeypatch):
                                                "--analysts", "market,news", "--save", "--no-show"])
 
     assert result.exit_code == 0, result.output
-    assert seen["flags"] == {**FLAGS, "html": None, "run_purpose": None}
+    assert seen["flags"] == {
+        **FLAGS,
+        "html": None,
+        "run_purpose": None,
+        "fundamentals_review": None,
+        "fundamentals_review_provider": None,
+        "fundamentals_review_llm": None,
+        "fundamentals_review_backend_url": None,
+    }
 
 
 @pytest.mark.unit
@@ -398,3 +407,33 @@ def test_a_page_the_browser_cannot_open_is_pointed_to(monkeypatch, tmp_path, cap
     run._offer_reports(STATE, _report_graph(tmp_path), "NVDA")
 
     assert "complete_report.html" in capsys.readouterr().out.split("the page is at:")[-1]
+
+@pytest.mark.unit
+def test_the_fundamentals_review_flags_pass_through(monkeypatch):
+    from typer.testing import CliRunner
+
+    from cli import main as cli_main
+
+    seen = {}
+    monkeypatch.setattr(cli_main, "run_analysis", lambda **kw: seen.update(kw))
+
+    result = CliRunner().invoke(
+        cli_main.app,
+        [
+            "--ticker", "NVDA",
+            "--date", "2026-09-23",
+            "--analysts", "market,fundamentals",
+            "--save", "--no-show",
+            "--fundamentals-review",
+            "--fundamentals-review-provider", "openai",
+            "--fundamentals-review-llm", "gpt-5.6",
+            "--fundamentals-review-backend-url", "https://example.invalid/v1",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    flags = seen["flags"]
+    assert flags["fundamentals_review"] is True
+    assert flags["fundamentals_review_provider"] == "openai"
+    assert flags["fundamentals_review_llm"] == "gpt-5.6"
+    assert flags["fundamentals_review_backend_url"] == "https://example.invalid/v1"

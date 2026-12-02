@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from tradingagents.graph.trading_graph import TradingAgentsGraph
-from tradingagents.reporting import write_report_tree
+from tradingagents.reporting import MAX_MAIN_WORDS, write_report_tree
 
 
 def _state():
@@ -65,7 +65,7 @@ def test_the_main_report_is_a_summary_and_the_appendix_is_the_record(tmp_path):
 
 
 @pytest.mark.unit
-def test_a_section_over_budget_points_to_the_appendix_instead_of_truncating(tmp_path):
+def test_a_long_section_is_published_whole_under_the_complete_budget(tmp_path):
     state = _state()
     state["final_trade_decision"] = (
         "**Rating**: Hold\n\n"
@@ -76,11 +76,13 @@ def test_a_section_over_budget_points_to_the_appendix_instead_of_truncating(tmp_
     main = write_report_tree(state, "AAPL", tmp_path, html=False).read_text()
 
     assert "truncated at" not in main
-    assert "Further detail is in `appendix.md`" in main
+    assert "Section shortened for length" not in main
+    assert "summary" in main
+    assert "thesis" in main
 
 
 @pytest.mark.unit
-def test_the_main_report_stays_under_five_thousand_words(tmp_path):
+def test_the_main_report_uses_the_complete_budget(tmp_path):
     state = _state()
     state["fundamentals_report"] = "analysis " * 4000
     state["research_package_artifact"] = "model " * 6000
@@ -89,8 +91,10 @@ def test_the_main_report_stays_under_five_thousand_words(tmp_path):
     state["final_trade_decision"] = "**Rating**: Hold\n\n" + ("decision " * 1000)
     main = write_report_tree(state, "AAPL", tmp_path, html=False).read_text()
 
-    # The header, the section headings and the closing note all count.
-    assert len(main.split()) <= 5000
+    # The header, the section headings and the closing note all count toward
+    # the safety ceiling, not toward an arbitrary truncation target.
+    assert len(main.split()) <= MAX_MAIN_WORDS
+    assert "Section shortened for length" not in main
 
 
 @pytest.mark.unit
@@ -127,7 +131,8 @@ def test_the_header_discloses_a_diagnostic_run_and_the_spec_source(tmp_path):
     )
     header = (tmp_path / "complete_report.md").read_text()
     assert "Authority: diagnostic" in header
-    assert "reused from C:/x/4062.T.json" in header
+    assert "reused from 4062.T.json" in header
+    assert "C:/x/" not in header
     assert "compatibility unknown" in header
 
 
@@ -302,3 +307,56 @@ def test_the_header_names_the_analysts_as_users_select_them(tmp_path):
     page = (tmp_path / "complete_report.html").read_text(encoding="utf-8")
     fields = re.findall(r'<span class="field">([^<]*)</span>', page)
     assert {"market", "sentiment", "news"} <= set(fields) and "social" not in page
+
+def test_sentence_split_protects_abbreviations():
+    from tradingagents.reporting import _sentences
+
+    assert _sentences("ATR is 743.61, i.e. elevated. Next sentence.") == [
+        "ATR is 743.61, i.e. elevated.",
+        "Next sentence.",
+    ]
+    assert _sentences("Revenue rose 12%, e.g. in Asia. Margin fell.") == [
+        "Revenue rose 12%, e.g. in Asia.",
+        "Margin fell.",
+    ]
+
+@pytest.mark.unit
+def test_the_header_separates_publication_status_from_decision_usability(tmp_path):
+    state = _state()
+    state["publication_status"] = "OK_WITH_QUALIFICATION"
+    state["publication_qualifications"] = ["a non-controlling check is qualified"]
+    state["decision_safety_check"] = "PASS"
+
+    header = write_report_tree(state, "AAPL", tmp_path, html=False).read_text()
+
+    assert "- PUBLICATION_STATUS: QUALIFIED" in header
+    assert "- DECISION_USABILITY: QUALIFIED" in header
+    assert "DECISION_SAFETY_CHECK: PASS (safe fallback available; not a decision pass)" in header
+
+
+@pytest.mark.unit
+def test_a_blocked_publication_is_not_actionable(tmp_path):
+    state = _state()
+    state["publication_status"] = "BLOCKED"
+    state["publication_reasons"] = ["SOURCE_CLAIM: a source claim contradicts its evidence"]
+    state["decision_safety_check"] = "PASS"
+
+    header = write_report_tree(state, "AAPL", tmp_path, html=False).read_text()
+
+    assert "- PUBLICATION_STATUS: BLOCKED" in header
+    assert "- DECISION_USABILITY: NOT_ACTIONABLE" in header
+    assert "- PUBLISHED_DECISION: NOT_RATED" in header
+
+@pytest.mark.unit
+def test_the_header_shows_the_actual_vendor_that_answered(tmp_path):
+    state = _state()
+    state["vendor_usage"] = {
+        "get_stock_data": ["bloomberg"],
+        "get_indicators": ["yfinance"],
+    }
+
+    header = write_report_tree(state, "AAPL", tmp_path, html=False).read_text()
+
+    assert "- Data used:" in header
+    assert "core_stock_apis bloomberg (get_stock_data)" in header
+    assert "technical_indicators yfinance (get_indicators)" in header

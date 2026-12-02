@@ -27,6 +27,10 @@ ANALYST_NODE_SPECS: dict[str, AnalystNodeSpec] = {
         agent_node="Market Analyst",
         report_key="market_report",
         tools=market_analyst.TOOLS,
+        # The verified technical evidence is a structured channel, not prose:
+        # without it the parent state loses every stable evidence id and the
+        # PM's technical-level check has nothing to verify against.
+        extra_output=(("technical_evidence", str),),
     ),
     "social": AnalystNodeSpec(
         # Saved configs select this analyst as "social". It fetches its
@@ -51,6 +55,14 @@ ANALYST_NODE_SPECS: dict[str, AnalystNodeSpec] = {
             ("segment_evidence_source", str),
             ("segment_evidence_schema_missing", bool),
             ("segment_evidence_retry", str),
+            ("fundamentals_cache_status", str),
+            # The review outcome is part of the analyst's contract, not a
+            # diagnostic: the report header and the cache record both carry it,
+            # and the output schema is the only place that decides whether the
+            # parent state keeps it.
+            ("fundamentals_review_status", str),
+            ("fundamentals_review_model", str),
+            ("fundamentals_review", str),
         ),
     ),
 }

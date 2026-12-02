@@ -167,8 +167,14 @@ def _securities(message) -> list:
 
 
 def _historical_frame(session, key: str, start: str, end: str,
-                      fields: tuple[str, ...] = HISTORICAL_FIELDS) -> pd.DataFrame:
-    """Daily prices or quarterly fundamentals for one key, as a raw frame."""
+                      fields: tuple[str, ...] = HISTORICAL_FIELDS,
+                      adjustment_split: bool = False) -> pd.DataFrame:
+    """Daily prices or quarterly fundamentals for one key, as a raw frame.
+
+    ``adjustment_split`` asks Bloomberg to restate pre-split closes onto the
+    current share basis. Relative momentum must use it: an unadjusted 2-for-1
+    split would read as a -50% return and corrupt both excess return and beta.
+    """
     quarterly = fields == INCOME_FIELDS
     service = session.getService(REFDATA)
     request = service.createRequest("HistoricalDataRequest")
@@ -183,6 +189,8 @@ def _historical_frame(session, key: str, start: str, end: str,
     # what FISCAL returns (2026-03-31, 2026-06-30 …). Prices stay ACTUAL.
     request.set("periodicityAdjustment", "FISCAL" if quarterly else "ACTUAL")
     request.set("periodicitySelection", "QUARTERLY" if quarterly else "DAILY")
+    if adjustment_split:
+        request.set("adjustmentSplit", True)
     session.sendRequest(request)
 
     deadline = time.time() + RESPONSE_TIMEOUT_MS / 1000
@@ -207,7 +215,12 @@ def _historical_frame(session, key: str, start: str, end: str,
                     row = rows.getValue(row_index)
                     record = {"Date": str(row.getElement("date").getValue())}
                     for field in fields:
-                        record[_RECORD_KEYS.get(field, field)] = _number(row, field)
+                        # Optional fields (an index has no VOLUME, a vendor may
+                        # withhold one history) are absent rather than zero. The
+                        # caller sees a null cell; it never invents a value.
+                        record[_RECORD_KEYS.get(field, field)] = (
+                            _number(row, field) if row.hasElement(field) else None
+                        )
                     records.append(record)
                 return pd.DataFrame(records)
     raise VendorUnavailableError(f"Bloomberg's desktop API timed out for {key}")
@@ -218,6 +231,37 @@ def _number(row, name: str) -> float | None:
     if element.isNull():
         return None
     return float(element.getValue())
+
+
+def price_series(
+    key: str, start: str, end: str, adjustment_split: bool = True
+) -> pd.DataFrame:
+    """Daily close series for an index or security, from PX_LAST only.
+
+    An index has no volume, so the OHLCV loader cannot serve it. This requests
+    the close series alone; the caller applies the same date rules to it. Splits
+    are adjusted by default so a split cannot read as a one-day return.
+    """
+    with _request_lock:
+        session = _session_for_request()
+        return _historical_frame(
+            session, key, start, end, fields=("PX_LAST",),
+            adjustment_split=adjustment_split,
+        )
+
+
+def historical_fields(key: str, start: str, end: str, fields: tuple[str, ...]) -> pd.DataFrame:
+    """A dated history for arbitrary fields, with absent fields left null."""
+    with _request_lock:
+        session = _session_for_request()
+        return _historical_frame(session, key, start, end, fields=fields)
+
+
+def reference_fields(
+    key: str, fields: tuple[str, ...], overrides: dict[str, str] | None = None
+) -> dict[str, object]:
+    """One ReferenceDataRequest, with optional Bloomberg field overrides."""
+    return _reference_fields(key, fields, overrides=overrides)
 
 
 # Vendor frame columns keep this system's names; income fields pass through as
@@ -294,8 +338,14 @@ def _bars_csv(key: str, start: str, end: str) -> str:
     return frame.to_csv(index=False)
 
 
-def _reference_fields(key: str, fields: tuple[str, ...]) -> dict[str, object]:
-    """One ReferenceDataRequest's worth of fields, or a typed failure."""
+def _reference_fields(
+    key: str, fields: tuple[str, ...], overrides: dict[str, str] | None = None
+) -> dict[str, object]:
+    """One ReferenceDataRequest's worth of fields, or a typed failure.
+
+    ``overrides`` are Bloomberg field overrides (``fieldId`` / ``value`` pairs),
+    used by the relative-momentum cross-check to pin beta's window and index.
+    """
     with _request_lock:
         session = _session_for_request()
         service = session.getService(REFDATA)
@@ -303,6 +353,12 @@ def _reference_fields(key: str, fields: tuple[str, ...]) -> dict[str, object]:
         request.append("securities", key)
         for field in fields:
             request.append("fields", field)
+        if overrides:
+            override_elements = request.getElement("overrides")
+            for field_id, value in overrides.items():
+                override = override_elements.appendElement()
+                override.setElement("fieldId", field_id)
+                override.setElement("value", str(value))
         session.sendRequest(request)
 
         deadline = time.time() + RESPONSE_TIMEOUT_MS / 1000

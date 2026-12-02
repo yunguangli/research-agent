@@ -1,0 +1,85 @@
+{
+  "consensus": {
+    "min_contributors": 3,
+    "providers": [
+      "bloomberg",
+      "factset",
+      "lseg",
+      "refinitiv",
+      "visible alpha",
+      "i/b/e/s",
+      "standard & poor's",
+      "s&p global"
+    ]
+  },
+  "conflicts": {
+    "tolerance": 0.005,
+    "base_case_rule": "min_fair_value",
+    "allowed_base_case_rules": [
+      "min_fair_value",
+      "max_fair_value",
+      "median_fair_value",
+      "primary_source"
+    ],
+    "unresolved_blocks_decision": true,
+    "block_verified_when_unresolved": true
+  },
+  "price": {
+    "second_source_required": true,
+    "near_limit_fraction": 0.9,
+    "zero_volume_invalid": true,
+    "corporate_action_break_invalid": true,
+    "corporate_action_jump_fraction": 0.35,
+    "max_session_gap_days": 5,
+    "missing_session_invalid": true,
+    "single_print_invalid": true,
+    "unreliable_blocks_price_return": true
+  },
+  "status": {
+    "verified_forbidden_when": [
+      "DEGRADED",
+      "FAILED",
+      "NOT_TESTED"
+    ],
+    "qualification_when": [
+      "PASS_WITH_QUALIFICATION",
+      "OK_WITH_QUALIFICATION"
+    ],
+    "material_challenges_qualify": true
+  },
+  "renderer": {
+    "required_sections_when_model": [
+      "Assumptions",
+      "Latest-quarter results"
+    ],
+    "enforce_required_sections": false,
+    "raw_internal_labels": [
+      "TECHNICAL_EVIDENCE:",
+      "SEGMENT_EVIDENCE:",
+      "SOURCE_FACTS:",
+      "MODEL_DERIVED_FACTS:",
+      "NARRATIVE PENDING",
+      "[[computed:",
+      "INTERNAL_DIAGNOSTIC_ONLY"
+    ],
+    "citation_prefixes": [
+      "doc-",
+      "src-"
+    ]
+  },
+  "units": {
+    "currency_pattern": "^[A-Z]{3}$",
+    "scale_suffixes": [
+      "unit",
+      "k",
+      "thousand",
+      "m",
+      "mn",
+      "mm",
+      "million",
+      "b",
+      "bn",
+      "billion"
+    ]
+  }
+}

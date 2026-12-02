@@ -87,8 +87,23 @@ def _coerce_max_tokens(value):
     return n
 
 
-# Providers that take OpenAI's ``openai_reasoning_effort``.
-REASONING_EFFORT_PROVIDERS = ("openai", "chatgpt")
+# Providers that take a reasoning/thinking effort level.
+REASONING_EFFORT_PROVIDERS = ("openai", "chatgpt", "openrouter")
+
+# The effort scale the gateways share. "xhigh" and "max" exist on some models;
+# a model that does not publish the chosen level keeps its own default.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def _coerce_reasoning_effort(value) -> str:
+    """Validate an effort level at startup, not as a provider 400 mid-run."""
+    effort = str(value).strip().lower()
+    if effort not in REASONING_EFFORTS:
+        raise ValueError(
+            f"reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}, "
+            f"got {value!r}"
+        )
+    return effort
 
 
 def build_llm_kwargs(config: dict) -> dict[str, Any]:
@@ -102,9 +117,15 @@ def build_llm_kwargs(config: dict) -> dict[str, Any]:
             kwargs["thinking_level"] = thinking_level
 
     elif provider in REASONING_EFFORT_PROVIDERS:
-        reasoning_effort = config.get("openai_reasoning_effort")
+        # The OpenAI-specific key keeps its meaning where it applies; the
+        # provider-neutral ``reasoning_effort`` applies everywhere else.
+        reasoning_effort = (
+            config.get("openai_reasoning_effort")
+            if provider in ("openai", "chatgpt")
+            else None
+        ) or config.get("reasoning_effort")
         if reasoning_effort:
-            kwargs["reasoning_effort"] = reasoning_effort
+            kwargs["reasoning_effort"] = _coerce_reasoning_effort(reasoning_effort)
 
     elif provider == "anthropic":
         effort = config.get("anthropic_effort")
@@ -152,5 +173,57 @@ def create_tier_client(config: dict, tier: str, **extra) -> BaseLLMClient:
     else:
         base_url = config.get(f"{tier}_think_backend_url")
     kwargs = build_llm_kwargs({**config, "llm_provider": provider})
+    tier_effort = config.get(f"{tier}_reasoning_effort")
+    if tier_effort:
+        # The writer's long report needs more of the budget for text than the
+        # RM/PM's short answers, so each tier may set its own effort.
+        kwargs["reasoning_effort"] = _coerce_reasoning_effort(tier_effort)
     return create_llm_client(provider=provider, model=config[f"{tier}_think_llm"], base_url=base_url,
                              **kwargs, **extra)
+
+
+def create_review_client(config: dict, **extra) -> BaseLLMClient:
+    """The optional second Fundamentals LLM.
+
+    It uses the deep tier unless the caller names a provider/model. Its own
+    endpoint belongs to ``fundamentals_review_backend_url``; when it shares the
+    main provider it may use ``backend_url``. A review temperature (default 0.0)
+    is forwarded only when set.
+    """
+    provider = str(
+        config.get("fundamentals_review_provider") or tier_provider(config, "deep")
+    ).lower()
+    main_provider = str(config.get("llm_provider") or "").lower()
+    deep_provider = tier_provider(config, "deep")
+    configured_model = str(config.get("fundamentals_review_llm") or "").strip()
+    if not configured_model and provider not in {main_provider, deep_provider}:
+        raise ValueError(
+            "A reviewer model is required when the Fundamentals reviewer uses a "
+            "different provider: set TRADINGAGENTS_FUNDAMENTALS_REVIEW_LLM or "
+            "--fundamentals-review-llm."
+        )
+    model = configured_model or str(config.get("deep_think_llm") or "")
+    if provider == main_provider:
+        base_url = config.get("fundamentals_review_backend_url") or config.get("backend_url")
+    elif provider == deep_provider:
+        base_url = config.get("fundamentals_review_backend_url") or config.get(
+            "deep_think_backend_url"
+        )
+    else:
+        base_url = config.get("fundamentals_review_backend_url")
+    review_config = {**config, "llm_provider": provider}
+    review_temperature = config.get("fundamentals_review_temperature")
+    if review_temperature is not None:
+        review_config["temperature"] = review_temperature
+    review_max_tokens = config.get("fundamentals_review_max_tokens")
+    if review_max_tokens is not None and review_max_tokens != "":
+        # The reviewer has its own output budget; it must not inherit the
+        # writer/RM/PM cap, and its lower cap must not reach the builder.
+        review_config["max_tokens"] = _coerce_max_tokens(review_max_tokens)
+    review_effort = config.get("fundamentals_review_reasoning_effort")
+    if review_effort:
+        # Its revision rewrites the whole report inside that 16k cap, so the
+        # reviewer keeps its own (lower) effort instead of the writer's.
+        review_config["reasoning_effort"] = review_effort
+    kwargs = build_llm_kwargs(review_config)
+    return create_llm_client(provider=provider, model=model, base_url=base_url, **kwargs, **extra)

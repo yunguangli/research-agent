@@ -29,6 +29,11 @@ def fmt_pct(value: float | None, decimals: int = 1, signed: bool = False) -> str
     return f"{value:+.{decimals}f}%" if signed else f"{value:.{decimals}f}%"
 
 
+def unit_label(unit: str | None) -> str:
+    """A typed unit as a reader writes it: ``TWD_bn`` -> ``TWD bn``."""
+    return str(unit or "").replace("_", " ").strip()
+
+
 def yoy(current: float | None, previous: float | None) -> str:
     if current is None or previous in (None, 0):
         return "n/a"
@@ -67,8 +72,31 @@ def annual_table(model: ModelResult) -> Table:
             cells.append(f"{delta:+.1f}pp" if delta is not None else "n/a")
     rows.append(cells)
 
+    # Actual periods carry the reported diluted EPS. The model series below is
+    # what the current share count would produce; it is never labelled actual.
+    cells = ["EPS (reported actual / model forecast)"]
+    for index, label in enumerate(labels):
+        row = model.row(label)
+        reported = getattr(row, "reported_eps", None)
+        value = (
+            reported
+            if row.basis == "actual" and reported is not None
+            else row.eps.get(spec.eps_basis)
+        )
+        cells.append(fmt(value))
+        if index > 0:
+            previous_row = model.row(labels[index - 1])
+            previous_reported = getattr(previous_row, "reported_eps", None)
+            previous = (
+                previous_reported
+                if previous_row.basis == "actual" and previous_reported is not None
+                else previous_row.eps.get(spec.eps_basis)
+            )
+            cells.append(yoy(value, previous))
+    rows.append(cells)
+
     for base in spec.share_bases:
-        cells = [f"EPS ({base.name.replace('_', ' ')})"]
+        cells = [f"EPS model ({base.name.replace('_', ' ')})"]
         for index, label in enumerate(labels):
             value = model.row(label).eps.get(base.name)
             cells.append(fmt(value))
@@ -155,6 +183,15 @@ def cashflow_table(model: ModelResult) -> Table:
     return headers, rows
 
 
+def render_bridge_base(bridge: Bridge, unit: str) -> str:
+    """The structured base sentence, independent of the narrative formula."""
+    kind = str(getattr(bridge, "base_kind", "") or "NOT_DECLARED").upper()
+    return (
+        f"Base: {bridge.base_period} {fmt(bridge.base_value)} {unit} "
+        f"(structured base: {kind})"
+    )
+
+
 def bridge_table(bridge: Bridge, unit: str) -> Table:
     headers = [f"{bridge.metric.replace('_', ' ').title()} bridge", unit]
     rows = [[f"{bridge.base_period} (base)", fmt(bridge.base_value)]]
@@ -201,7 +238,11 @@ def scenario_table(valuation: Valuation, currency: str) -> Table:
     headers = ["Scenario", "Assumptions", "Revenue", "Operating profit", "EPS", "P/E", "Target", "Upside / downside"]
     rows = [
         [
-            scenario["name"],
+            (
+                f"{scenario['name']} scenario"
+                if str(scenario["name"]).strip().lower().startswith("base")
+                else scenario["name"]
+            ),
             scenario["assumptions"],
             fmt(scenario["revenue"], 0),
             fmt(scenario["operating_profit"], 0),

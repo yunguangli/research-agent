@@ -18,6 +18,7 @@ all three agents log the same warnings when fallback fires.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -97,6 +98,57 @@ def invoke_structured(
         logger.warning(
             "%s: structured-output attempt failed (%s)", agent_name, exc
         )
+        return None
+
+
+def _first_json_object(text: str) -> dict | None:
+    """The first complete JSON object in a model answer, if there is one."""
+    decoder = json.JSONDecoder()
+    for index, character in enumerate(str(text or "")):
+        if character != "{":
+            continue
+        try:
+            value, _end = decoder.raw_decode(text[index:])
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def invoke_json_schema(
+    llm: Any,
+    prompt: Any,
+    schema: type[T],
+    agent_name: str,
+    status: dict | None = None,
+) -> T | None:
+    """One plain-JSON attempt before free text.
+
+    A model that ignores a tool-call schema may still answer a direct JSON
+    request. The object is validated against the same Pydantic schema, so a
+    partial answer is rejected rather than published as if structured.
+    """
+    schema_text = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+    instruction = (
+        "Return only one JSON object, with no prose and no markdown fence. "
+        "It must validate against this JSON Schema:\n" + schema_text
+    )
+    request = (
+        prompt + [{"role": "user", "content": instruction}]
+        if isinstance(prompt, list)
+        else f"{prompt}\n\n{instruction}"
+    )
+    try:
+        response = llm.invoke(request)
+        data = _first_json_object(getattr(response, "content", "") or "")
+        if data is None:
+            raise ValueError("no JSON object in the plain-JSON answer")
+        return schema.model_validate(data)
+    except Exception as exc:
+        if status is not None:
+            status["reason"] = f"{type(exc).__name__}: {exc}"[:200]
+        logger.warning("%s: plain-JSON schema attempt failed (%s)", agent_name, exc)
         return None
 
 

@@ -1,0 +1,379 @@
+SENTIMENT ANALYST — CURRENT BEHAVIOUR AND ENHANCEMENT FINDINGS
+Generated: 2026-11-27
+Scope: TradingAgents sentiment analyst (internal key: "social"), its data sources,
+prompt, structured output, downstream use, and proposed changes for non-US names
+such as 2383.TW (Elite Material) and 4062.T (Ibiden).
+
+================================================================================
+1. CURRENT PIPELINE
+================================================================================
+
+File: tradingagents/agents/analysts/sentiment_analyst.py
+
+1. The node runs only when the "sentiment" analyst is selected. Its internal
+   graph key is "social"; reporting maps it to "sentiment".
+
+2. Window:
+   start_date = trade_date - 7 calendar days
+   end_date   = trade_date
+
+3. Before calling the model, the node synchronously pre-fetches three sources:
+
+   a) Yahoo Finance news
+      - Via tradingagents/agents/tools.py::get_news -> news_data vendor
+        (currently yfinance).
+      - Headlines, summaries, publishers and links.
+      - The fetcher filters articles by publication date to the requested window.
+
+   b) StockTwits
+      - Via tradingagents/dataflows/vendors/stocktwits.py.
+      - Public symbol stream; no API key.
+      - Up to 30 recent messages.
+      - Each message contributes: timestamp, username, user-labelled sentiment
+        (Bullish / Bearish / no-label), and body (truncated to 280 chars).
+      - The block starts with counts: Bullish N (x%), Bearish N (x%),
+        Unlabeled N, Total N.
+
+   c) Reddit
+      - Via tradingagents/dataflows/vendors/reddit.py.
+      - Public Atom/RSS search across r/wallstreetbets, r/stocks, r/investing
+        (or crypto communities for crypto pairs).
+      - Up to 5 posts per subreddit.
+      - Title, date and body excerpt (truncated to 240 chars).
+      - The RSS feed carries no score, comment count or engagement data.
+
+4. Optional Jev screening:
+   - tradingagents/agents/post_screen.py.
+   - Active only when TYPESAFE_API_KEY is set.
+   - Jev asks two questions per post: is it about the instrument, and is the
+     author bullish/bearish/neutral on the stock.
+   - Off-topic posts are dropped; a stance count heads the source block.
+   - In the current environment TYPESAFE_API_KEY is not set, so screening is
+     disabled and the posts are passed through unscreened.
+
+5. One LLM call receives all three source blocks in the system prompt. The prompt
+   instructs the model to:
+   - read the StockTwits Bullish/Bearish ratio, with sample-size caveats;
+   - look for cross-source divergence;
+   - read Reddit bodies, not just titles, and not infer engagement;
+   - distinguish opinion from event;
+   - identify recurring narrative themes, catalysts and risks;
+   - flag missing/sparse data in confidence;
+   - treat past sentiment as non-predictive.
+
+6. Structured output:
+   tradingagents/agents/schemas.py::SentimentReport
+   - overall_band: Bullish / Mildly Bullish / Neutral / Mixed / Mildly Bearish /
+     Bearish
+   - overall_score: 0-10 (5 neutral)
+   - confidence: low / medium / high
+   - narrative: source-by-source analysis, divergences, themes, catalysts,
+     risks, and a Markdown summary table.
+
+   render_sentiment_report() prepends:
+   **Overall Sentiment:** **Band** (Score: x/10)
+   **Confidence:** ...
+
+7. State/output:
+   - sentiment_report: the rendered text
+   - messages: one AIMessage
+   - saved as 1_analysts/sentiment.md and into appendix.md
+
+================================================================================
+2. DOWNSTREAM USE
+================================================================================
+
+The sentiment report reaches only the three risk debators directly:
+
+  tradingagents/agents/risk_mgmt/aggressive_debator.py
+  tradingagents/agents/risk_mgmt/conservative_debator.py
+  tradingagents/agents/risk_mgmt/neutral_debator.py
+
+Each injects the text as "Social Media Sentiment Report".
+
+The Portfolio Manager does not receive sentiment_report directly. It sees the
+sentiment only through the risk-debate history.
+
+The Research Manager does not receive sentiment_report directly either.
+
+The audit treats sentiment_report as a prose section; it does not verify the
+band, score, ratios or sample counts.
+
+Important: although SentimentReport has structured fields, overall_band and
+overall_score are not consumed programmatically anywhere else in the codebase.
+They are rendered into the report text and then treated as prose.
+
+When sentiment and news analysts are turned off:
+  - sentiment_report and news_report are empty;
+  - the risk debators receive placeholders;
+  - case_availability() reports the missing inputs as an evidence gap, not as
+    a neutral signal;
+  - the report header lists missing inputs.
+
+================================================================================
+3. DATA COVERAGE — WHAT ACTUALLY ARRIVES
+================================================================================
+
+Tested on 2026-11-27:
+
+  StockTwits:
+    2383.TW -> HTTP 404 (unavailable)
+    4062.T  -> HTTP 404 (unavailable)
+    AAPL    -> messages returned (Bullish 2, Bearish 0, Unlabeled 3 in a
+               5-message sample)
+
+  Root cause:
+    StockTwits' public symbol stream is US/crypto-centric. The fetcher passes
+    the raw ticker through for non-crypto names, so 2383.TW and 4062.T do not
+    resolve. The block becomes:
+      <stocktwits unavailable: HTTPError>
+
+  Reddit:
+    The search query is the raw ticker ("2383.TW", "4062.T"), not the company
+    name. Non-US ticker strings are unlikely to match discussion. The RSS feed
+    also carries no score or comment count, so engagement cannot be judged.
+
+  Yahoo Finance news:
+    The fetcher may find some local news, but Yahoo tags few articles for most
+    non-US listings. The code explicitly treats an empty tagged feed as
+    "unavailable", not "no news".
+
+  Jev:
+    Disabled because TYPESAFE_API_KEY is not set. Spam, multi-ticker posts and
+    off-topic chatter are not filtered unless the model ignores them.
+
+Consequence for Elite/Ibiden:
+  For these names the sentiment analyst is effectively a second Yahoo-news
+  analyst with no social coverage. The social half is unavailable, so the
+  report may still state a band/score based on news or placeholders. That is
+  why turning sentiment off for these runs was rational.
+
+================================================================================
+4. CURRENT WEAKNESSES
+================================================================================
+
+1) Non-US social coverage is effectively absent.
+   StockTwits 404s on .TW/.T tickers; Reddit searches the raw ticker. The
+   analyst can look populated while the retail signal is empty.
+
+2) News duplication.
+   The sentiment analyst prefetches get_news, the same Yahoo feed the News
+   Analyst uses. With both analysts on, two LLM calls analyze overlapping
+   headlines. There is no shared fetch or single owner of news.
+
+3) No deterministic evidence layer.
+   The band, score and confidence are LLM output. The counts and ratios exist
+   only in prose. Nothing downstream can verify a claim such as "70% bullish"
+   or cite a specific post/message.
+
+4) Structured fields are unused.
+   overall_band and overall_score are rendered but not read by the risk
+   debators, PM, Research Manager or audit as structured values.
+
+5) "Neutral" conflates no data with balanced sentiment.
+   The band enum has no "No Signal" / "Insufficient Data" state. If all sources
+   are unavailable, the model may still choose a band; confidence may be low,
+   but the risk debate can read the band as a signal. case_availability only
+   checks whether the report text is non-empty.
+
+6) Historical runs are not genuinely point-in-time for social sentiment.
+   The fetchers filter by timestamp and report coverage gaps, which is good.
+   But the public feeds are not archives: a historical window outside the feed
+   returns unavailable/gap, not a historical sentiment read. The report must
+   not turn that gap into "no discussion" or "neutral".
+
+7) Reddit can be slow.
+   A 429 triggers a 60-second backoff (with jitter) before one retry. The whole
+   analyst subgraph waits; for a non-US ticker with no posts, this can be pure
+   latency before returning empty.
+
+8) The LLM is called even when all sources are placeholders.
+   There is no deterministic no-data gate. This wastes tokens and invites
+   invented nuance from empty blocks.
+
+9) No local-language sources.
+   Taiwan/Japan discussion is on PTT, local news, Kabutan, local IR/press
+   releases, etc., not r/wallstreetbets or StockTwits. English social sources
+   are structurally mismatched for these markets.
+
+10) Influence is indirect.
+    Sentiment reaches the PM only through the risk-debate history. There is no
+    compact, citable sentiment packet in the PM or Research Manager prompt.
+
+11) No source weighting.
+    News, StockTwits and Reddit are presented as three peers. There is no
+    deterministic weighting by sample size, source reliability, recency or
+    market relevance.
+
+12) No dedup/relevance filter without Jev.
+    The same post can appear multiple times; multi-ticker spam and promotion
+    remain in the prompt. Jev is optional and currently off.
+
+================================================================================
+5. RECOMMENDED ENHANCEMENTS
+================================================================================
+
+The goal should be: sentiment is a transparent, point-in-time, citable input
+for timing/context, not a blended score that looks more precise than its data.
+
+Phase 1 — Make the current analyst honest and cheap
+---------------------------------------------------
+A. Add a deterministic SentimentSnapshot computed in code:
+   - per-source status: available / empty / unavailable / coverage_gap
+   - message and post counts, date coverage, deduplicated sample
+   - StockTwits bullish/bearish/unlabeled counts and ratio
+   - news article count and publisher mix
+   - Reddit post count and subreddit coverage
+   - optional Jev stance counts
+   - a minimum-sample gate
+
+B. Split institutional and retail signals:
+   - Institutional tone: news, company releases, dated broker/transcript
+     commentary.
+   - Retail sentiment: StockTwits, Reddit, local forums.
+   - Report them separately; do not average them into one band/score.
+   - Treat cross-source divergence as its own signal.
+
+C. Add an availability gate:
+   - If no source has enough usable data, return a deterministic
+     "Sentiment: UNAVAILABLE / NO SIGNAL" report.
+   - Do not call the LLM in that case.
+   - This directly fixes Elite/Ibiden: StockTwits 404, Reddit no coverage,
+     Yahoo news only.
+
+D. Add a "No Signal" / "Insufficient Data" state:
+   - Do not use "Neutral" for silence.
+   - Neutral means genuinely balanced evidence.
+   - No Signal means no usable evidence.
+
+E. Add structured sentiment evidence IDs, verified against the snapshot:
+   - sent_stocktwits_bull_ratio_above_70
+   - sent_stocktwits_bearish_ratio_above_70
+   - sent_stocktwits_sample_low
+   - sent_news_tone_negative
+   - sent_news_tone_positive
+   - sent_reddit_mentions_sparse
+   - sent_institutional_retail_divergence
+   - sent_no_social_coverage
+   - sent_data_unavailable
+   Each item should carry source, observed/comparison values, direction,
+   timeframe and source refs (message IDs/URLs) where available.
+
+F. Bound operations:
+   - Fetch sources in parallel with per-source timeouts.
+   - Cap or skip Reddit's 60-second 429 backoff for non-US tickers.
+   - Cache the Yahoo news block for the run.
+   - Avoid calling the LLM when the gate fails.
+
+Phase 2 — Make it useful for Taiwan/Japan
+-----------------------------------------
+G. Add local source adapters or explicitly mark retail unavailable:
+   - Taiwan: PTT stock board, Yahoo Taiwan news, cnyes/MoneyDJ, company IR.
+   - Japan: Kabutan, Yahoo Japan Finance, company IR/press releases.
+   - Do not strip .TW/.T and search StockTwits blindly; a numeric ticker may
+     resolve to a different US security.
+
+H. Use the research corpus for institutional tone:
+   - Dated sell-side notes, transcripts and presentations are already
+     point-in-time and company-specific.
+   - This can replace or complement Yahoo news for non-US names.
+   - It must not duplicate the Fundamentals Analyst's job; sentiment reads
+     tone and narrative, not the operating model.
+
+Phase 3 — Make it influence the decision properly
+--------------------------------------------------
+I. Add a compact sentiment packet for the risk debators and PM:
+   - Institutional tone: negative / positive / mixed / unavailable
+   - Retail sentiment: bullish / bearish / mixed / unavailable
+   - Sample sizes and source coverage
+   - Divergence flag
+   - Confidence and reason
+
+J. Guard the decision:
+   - Sentiment may adjust timing, confirmation conditions and confidence.
+   - It must not change the rating or fair value by itself.
+   - The PM may cite only verified sentiment evidence IDs.
+   - A missing sentiment report is an evidence gap, not neutral.
+
+K. Point-in-time policy:
+   - Current/same-day run: allow live feeds.
+   - Historical run: archived news, dated corpus only, or explicit
+     UNAVAILABLE.
+   - Never use today's social feed for a past date.
+
+L. Calibration:
+   - Before assigning weights or a score, test the signal against subsequent
+     returns across US, Taiwan and Japan names.
+   - Keep band/score secondary until there is evidence that the mapping is
+     useful.
+
+================================================================================
+6. DECISIONS NEEDED
+================================================================================
+
+1. Scope: separate institutional and retail signals, or keep one blended
+   band/score? Recommendation: separate.
+
+2. Elite/Ibiden: add local-language sources, use dated corpus/news as
+   institutional tone, or mark retail sentiment unavailable? Recommendation:
+   corpus/news for institutional tone; mark retail unavailable unless a local
+   adapter is added.
+
+3. Historical runs: archived-only sentiment, or no sentiment at all?
+   Recommendation: archived-only; otherwise UNAVAILABLE.
+
+4. Influence: keep sentiment in the risk debate only, or add a compact packet
+   to the PM/Research Manager? Recommendation: add the packet, but make it
+   timing/context only.
+
+5. Determinism: adopt a deterministic snapshot + evidence IDs, or keep the
+   current prompt-only judgment? Recommendation: deterministic snapshot,
+   LLM interpretation.
+
+6. Jev: do you have a TYPESAFE_API_KEY? If not, should we add local
+   dedup/relevance heuristics, or leave posts unscreened and explicitly say so?
+
+================================================================================
+7. KEY CODE REFERENCES
+================================================================================
+
+Sentiment node and prompt:
+  tradingagents/agents/analysts/sentiment_analyst.py
+
+Structured output:
+  tradingagents/agents/schemas.py::SentimentReport
+  tradingagents/agents/schemas.py::render_sentiment_report
+
+Social fetchers:
+  tradingagents/dataflows/vendors/stocktwits.py
+  tradingagents/dataflows/vendors/reddit.py
+
+Optional screening:
+  tradingagents/agents/post_screen.py
+
+News feed:
+  tradingagents/agents/tools.py::get_news
+  tradingagents/dataflows/vendors/yahoo/news.py
+
+Downstream:
+  tradingagents/agents/risk_mgmt/aggressive_debator.py
+  tradingagents/agents/risk_mgmt/conservative_debator.py
+  tradingagents/agents/risk_mgmt/neutral_debator.py
+  tradingagents/agents/context.py::case_availability
+  tradingagents/reporting.py
+
+================================================================================
+8. BOTTOM LINE
+================================================================================
+
+The current sentiment analyst is a reasonable US-large-cap prototype:
+Yahoo news + StockTwits + Reddit, one LLM call, a band/score/confidence header.
+It is not a good fit for Elite/Ibiden: StockTwits 404s, Reddit is searched by
+raw non-US ticker, Jev is off, and the only remaining source duplicates the
+News Analyst.
+
+The right next step is not a bigger prompt. It is a deterministic snapshot,
+separate institutional/retail signals, an availability gate, structured
+evidence IDs, and a point-in-time policy. That makes the analyst honest for
+non-US names and gives the risk debate and PM something they can actually
+verify.

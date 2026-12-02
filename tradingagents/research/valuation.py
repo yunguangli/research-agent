@@ -45,6 +45,9 @@ class Valuation:
     scenarios: list[dict]
     method_note: str
     eps_available: bool = True
+    multiple_low: float = 0.0
+    multiple_high: float = 0.0
+    multiple_base: float = 0.0
     # The second, independent method: enterprise value from EBITDA.
     ev_ebitda_multiple: float | None = None
     ebitda: float | None = None
@@ -74,6 +77,9 @@ class Valuation:
             "fair_value_low": self.fair_value_low,
             "fair_value_mid": self.fair_value_mid,
             "fair_value_high": self.fair_value_high,
+            "multiple_low": self.multiple_low,
+            "multiple_high": self.multiple_high,
+            "multiple_base": self.multiple_base,
             "sensitivity": [row.to_dict() for row in self.sensitivity],
             "scenarios": self.scenarios,
             "method_note": self.method_note,
@@ -90,15 +96,41 @@ class Valuation:
 def value(model: ModelResult) -> Valuation:
     spec = model.spec
     spec_valuation = spec.valuation
-    basis = spec_valuation.fair_value_basis or spec.eps_basis
+    declared_basis = (spec_valuation.fair_value_basis or "").strip()
+    basis = declared_basis or spec.eps_basis
     row = _forecast_row(model)
     eps = row.eps.get(basis)
-    eps_available = eps is not None
-    if eps is None:
+
+    # A declared valuation basis that names no share base produces a zero EPS
+    # and a meaningless 0-0 band. Fall back to the model's EPS basis, then to
+    # any base with a positive EPS. Record the substitution instead of
+    # publishing a zero valuation.
+    if eps is None or eps <= 0:
+        fallbacks = [spec.eps_basis] + [base.name for base in spec.share_bases]
+        for fallback in dict.fromkeys(fallbacks):
+            if not fallback or fallback == basis:
+                continue
+            candidate = row.eps.get(fallback)
+            if candidate is not None and candidate > 0:
+                basis = fallback
+                eps = candidate
+                spec_valuation.fair_value_basis = fallback
+                note = (
+                    f"Fair-value basis {declared_basis or basis!r} has no "
+                    f"positive EPS; using {fallback!r}."
+                )
+                if note not in spec.warnings:
+                    spec.warnings.append(note)
+                break
+
+    eps_available = eps is not None and eps > 0
+    if not eps_available:
         eps = 0.0
 
     low = spec_valuation.fair_value_low
     high = spec_valuation.fair_value_high
+    multiple_low = float(spec_valuation.fair_value_multiple_low or 0.0)
+    multiple_high = float(spec_valuation.fair_value_multiple_high or 0.0)
     if eps_available:
         if low is None:
             low = eps * spec_valuation.fair_value_multiple_low
@@ -106,8 +138,20 @@ def value(model: ModelResult) -> Valuation:
             high = eps * spec_valuation.fair_value_multiple_high
         if low > high:
             raise ModelError(f"Fair value range is inverted: low {low:g} > high {high:g}")
+        if eps:
+            if not multiple_low:
+                multiple_low = low / eps
+            if not multiple_high:
+                multiple_high = high / eps
     else:
-        low = high = 0.0
+        # No positive EPS means no P/E band. None, never 0-0: the report and the
+        # status layer treat a missing band as UNAVAILABLE, not verified.
+        low = high = None
+    multiple_base = (
+        (multiple_low + multiple_high) / 2
+        if (multiple_low or multiple_high)
+        else 0.0
+    )
 
     price = spec_valuation.price
     multiples = spec_valuation.sensitivity_multiples or [
@@ -155,12 +199,15 @@ def value(model: ModelResult) -> Valuation:
         price=price,
         pe=price / eps if eps else 0.0,
         fair_value_low=low,
-        fair_value_mid=(low + high) / 2,
+        fair_value_mid=(low + high) / 2 if low is not None and high is not None else None,
         fair_value_high=high,
         sensitivity=sensitivity,
         scenarios=scenarios,
         method_note=spec_valuation.method_note,
         eps_available=eps_available,
+        multiple_low=multiple_low,
+        multiple_high=multiple_high,
+        multiple_base=multiple_base,
         ev_ebitda_multiple=ev_multiple,
         ebitda=ebitda,
         enterprise_value=ev,
@@ -217,6 +264,26 @@ def _ev_ebitda(
     multiple = spec.valuation.ev_ebitda_multiple
     ebitda = _ebitda(model, row.label)
     net_debt = spec.net_debt.value if spec.net_debt is not None else None
+    from . import capital
+
+    mode = (
+        capital.valuation_mode(spec, spec.valuation.price)
+        if _feature("CAPITAL_MODES_V1")
+        else "unknown"
+    )
+    if capital.unsettled_convertibles(spec) and mode == "unknown":
+        # A detected convertible with no resolved treatment cannot be placed in
+        # debt or in the share count. Publishing an EV bridge would silently
+        # choose one; the method is unavailable until the instrument is resolved.
+        return multiple, ebitda, None, None, None, True
+    if mode == "debt" and any(
+        item.face_value is None for item in spec.capital_structure.convertibles
+    ):
+        return multiple, ebitda, None, None, None, True
+    if mode == "assumed_converted" and any(
+        item.shares_m is None for item in spec.capital_structure.convertibles
+    ):
+        return multiple, ebitda, None, None, None, True
     if (
         multiple is None
         or ebitda is None
@@ -225,10 +292,8 @@ def _ev_ebitda(
         or not spec.net_debt.components_verified()
     ):
         return multiple, ebitda, None, None, None, True
-    from . import capital
     from .shares import equity_value_basis, forecast_eps_basis, market_cap_basis
 
-    mode = capital.valuation_mode(spec) if _feature("CAPITAL_MODES_V1") else "unknown"
     if mode == "debt" and spec.capital_structure is not None:
         face = sum(
             float(item.face_value) for item in spec.capital_structure.convertibles

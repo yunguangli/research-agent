@@ -15,6 +15,7 @@ from tradingagents.dataflows.router import no_data_available, route_to_vendor, v
 from tradingagents.dataflows.snapshot import build_verified_market_snapshot
 from tradingagents.dataflows.vendors.research_corpus import (
     CorpusError,
+    CorpusStore,
     list_research_documents as corpus_list_documents,
     read_research_document as corpus_read_document,
     research_dir_from_env,
@@ -321,7 +322,99 @@ def search_research_documents(
         return f"DATA_UNAVAILABLE: {exc}"
 
 
-CORPUS_TOOLS = (list_research_documents, read_research_document, search_research_documents)
+def corpus_digest(
+    ticker: str,
+    trade_date: str = "",
+    *,
+    max_chars_per_document: int = 6000,
+    max_total_chars: int = 45000,
+) -> str:
+    """Every visible corpus document as one bounded, citation-ready digest."""
+    root = research_dir_from_env()
+    if root is None:
+        return "DATA_UNAVAILABLE: no research corpus is configured for this run."
+    try:
+        store = CorpusStore(resolve_corpus_root(root, ticker), ticker)
+        records = store.list_documents(trade_date or None)
+    except (CorpusError, OSError) as exc:
+        return f"DATA_UNAVAILABLE: {exc}"
+    if not records:
+        return "DATA_UNAVAILABLE: the corpus has no visible evidence documents."
+    total = max(1000, int(max_total_chars))
+    per_document = max(
+        1, min(int(max_chars_per_document), total // max(1, len(records)))
+    )
+    lines = [
+        f"CORPUS DIGEST - {len(records)} visible document(s), top-level directory only. "
+        "Every document is listed; a truncated excerpt is marked. Use "
+        "read_research_document for a full document or search_research_documents "
+        "for a term."
+    ]
+    used = 0
+    for record in records:
+        header = (
+            f"\n--- {record.document_id} | {record.doc_type} | "
+            f"{record.published_at or 'date unknown'} | {record.title} ---"
+        )
+        if record.llm_use == "none":
+            lines.append(header + "\n[text withheld: the licence does not permit model use]")
+            continue
+        budget = min(per_document, total - used)
+        if budget <= 0:
+            lines.append(header + "\n[not included: the total character budget was reached]")
+            continue
+        try:
+            text = store.read_document(
+                record.document_id,
+                max_chars=budget,
+                for_llm=True,
+                as_of=trade_date or None,
+            )
+        except (CorpusError, OSError) as exc:
+            lines.append(header + f"\n[unreadable: {exc}]")
+            continue
+        used += len(text)
+        suffix = ""
+        if len(text) >= budget:
+            suffix = (
+                "\n[truncated at the digest budget; use read_research_document for the rest]"
+            )
+        lines.append(header + "\n" + text + suffix)
+    return "\n".join(lines)
+
+
+@tool
+def read_all_research_documents(
+    ticker: Annotated[str, InjectedState("company_of_interest")],
+    trade_date: Annotated[str, InjectedState("trade_date")] = "",
+    max_chars_per_document: Annotated[
+        int, "Maximum characters returned for any one document"
+    ] = 6000,
+    max_total_chars: Annotated[int, "Maximum characters across the whole digest"] = 45000,
+) -> str:
+    """Read every visible document in the corpus as one bounded digest.
+
+    The top-level corpus directory is the whole evidence set; subdirectories are
+    not read. Every document gets a header and a bounded excerpt so the analyst
+    cannot silently omit a source because its title looked less relevant. A
+    truncated document says so and can be read in full with
+    read_research_document. A licence that forbids model use is respected and
+    named; it is not silently skipped.
+    """
+    return corpus_digest(
+        ticker,
+        trade_date,
+        max_chars_per_document=max_chars_per_document,
+        max_total_chars=max_total_chars,
+    )
+
+
+CORPUS_TOOLS = (
+    list_research_documents,
+    read_research_document,
+    search_research_documents,
+    read_all_research_documents,
+)
 
 
 @tool

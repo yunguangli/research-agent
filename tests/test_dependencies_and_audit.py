@@ -390,3 +390,52 @@ def test_two_schema_misses_make_the_trader_advisory_and_scrub_levels():
     assert "Entry Price**: not provided" in plan
     assert "5%" not in plan
     assert structured.invoke.call_count == 2
+
+def test_missing_conditions_on_a_verified_valuation_are_a_qualification():
+    """The decision's own triggers can supply conditions for a verified call."""
+    result = audit_action(
+        _audit(
+            [],
+            horizon="",
+            confirmation_conditions=[],
+            invalidation_conditions=[],
+        ),
+        action="BUY",
+        valuation_verified=True,
+    )
+    assert result["validation_passed"] is True
+    assert result["substantive_failures"] == []
+    assert "no confirmation condition is stated" in result["documentation_failures"]
+    assert "no invalidation condition is stated" in result["documentation_failures"]
+
+
+def test_missing_conditions_without_a_verified_valuation_still_fail():
+    """A Sell without a verified valuation may not rely on undocumented conditions."""
+    result = audit_action(
+        _audit(
+            [],
+            horizon="",
+            confirmation_conditions=[],
+            invalidation_conditions=[],
+        ),
+        action="SELL",
+        valuation_verified=False,
+    )
+    assert result["validation_passed"] is False
+    assert "no confirmation condition is stated" in result["failure_reasons"]
+    assert "no invalidation condition is stated" in result["failure_reasons"]
+
+def test_missing_conditions_on_a_non_valuation_buy_still_fail():
+    """A directional Buy without a valuation also needs documented conditions."""
+    result = audit_action(
+        _audit(
+            [],
+            horizon="",
+            confirmation_conditions=[],
+            invalidation_conditions=[],
+        ),
+        action="BUY",
+        valuation_verified=False,
+    )
+    assert result["validation_passed"] is False
+    assert result["documentation_blocking"] is True

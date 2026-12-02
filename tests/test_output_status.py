@@ -131,7 +131,7 @@ def test_the_header_reports_each_output_status_separately():
         None,
     )
 
-    assert "- Operating model: VERIFIED" in header
+    assert "- OPERATING_MODEL_ARITHMETIC: VERIFIED" in header
     assert "- EPS model: SUPPRESSED" in header
     assert "- Valuation: CALCULATION_STATUS=SUPPRESSED" in header
     assert "- MODEL_NODE_SENSITIVITY_STATUS: UNAVAILABLE" in header
@@ -167,7 +167,9 @@ def test_pm_actions_stated_only_in_prose_become_advisory():
     })
 
     assert result["action_status"] == "advisory"
-    assert "advisory, not schema-validated" in result["final_trade_decision"]
+    assert "Decision completion note" in result["final_trade_decision"]
+    assert "new-investor action derived as Wait" in result["final_trade_decision"]
+    assert "existing-holder action derived as Hold" in result["final_trade_decision"]
     assert structured.invoke.call_count == 2
 
 

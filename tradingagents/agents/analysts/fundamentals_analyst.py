@@ -2,9 +2,16 @@ import json
 import logging
 import os
 
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
-from tradingagents.agents.analysts.turn import take_turn
+from tradingagents.agents.analysts import fundamentals_review
+from tradingagents.agents.analysts.turn import (
+    final_history,
+    finish_reason,
+    message_text,
+    take_turn,
+)
 from tradingagents.agents.context import (
     fill_placeholders,
     get_instrument_context_from_state,
@@ -14,6 +21,7 @@ from tradingagents.agents.context import (
 )
 from tradingagents.agents.tools import (
     CORPUS_TOOLS,
+    corpus_digest,
     get_balance_sheet,
     get_cashflow,
     get_fundamentals,
@@ -22,6 +30,7 @@ from tradingagents.agents.tools import (
 )
 from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.date_window import is_historical
+from tradingagents.research import fundamentals_cache
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +92,9 @@ Available tools:
 
 Available research corpus:
 {{research_corpus_description_or_null}}
+
+CORPUS DIGEST (every visible document, bounded; use this as the first pass):
+{{corpus_digest_or_null}}
 
 Available normalized financial dataset or verified model:
 {{verified_model_or_null}}
@@ -987,13 +999,10 @@ horizon-specific investment recommendation."
 21. RATING AND INVESTMENT CONCLUSION
 ============================================================
 
-Use the rating vocabulary supplied in {{rating_vocabulary_or_null}}.
+Use the rating vocabulary: {{rating_vocabulary_or_null}}.
 
-If no rating vocabulary is supplied, use:
-
-- Positive;
-- Neutral;
-- Negative.
+Do not describe the vocabulary as missing or as supplied by the runtime. If
+the list above is empty, use Positive, Neutral and Negative.
 
 Base the rating on expected risk and reward over the stated decision horizon.
 
@@ -1085,180 +1094,169 @@ Do not report numerical precision greater than the source or model supports.
 ============================================================
 
 Write a decision-focused report. Prioritize material investment issues over
-descriptive completeness.
+descriptive completeness. Use tables to compress repeated prose.
 
-Use the following sections:
+Use exactly the following eight sections, in this order. Do not add a separate
+summary table at the end; the Executive conclusion is the summary.
 
 # Fundamental Analysis: {{instrument_ticker}}
 
+If the verified model is unavailable, the corpus is incomplete, or the fiscal
+labels need mapping, put at most three short sentences here before section 1.
+Do not repeat this note in the sections.
+
 ## 1. Executive conclusion
 
-Include:
+Open the section with the valuation snapshot, before the rating prose:
 
-- Fundamental rating;
-- Decision horizon;
-- Business direction;
-- Earnings direction;
-- Forecast position versus guidance and consensus;
-- Cash-flow quality;
-- Balance-sheet condition;
-- Valuation conclusion;
-- Main catalyst;
-- Main risk;
+| Price | P/E | P/FCF | Fair value | Rating |
+|---:|---|---:|---:|---|
+| ... | ... | ... | ... | ... |
+
+Basis: state the price date; P/E = share price / period diluted EPS; P/FCF =
+market capitalisation / free cash flow, or price / FCF per share; FCF =
+operating cash flow - capital expenditure. Label each multiple MODEL, ANALYST or
+TRAILING, with its period and share basis. If the model is unavailable, still
+show the snapshot, label the multiples ANALYST or TRAILING, and write n/a for a
+basis that cannot be computed. If FCF is negative, show n/m and explain; never
+show a negative multiple. Mark every calculation with [[computed: ...]].
+
+Then, in at most six bullets:
+- Fundamental rating and decision horizon;
+- Business and earnings direction, one line each;
+- Forecast versus guidance and consensus;
+- Cash-flow and balance-sheet quality;
+- Main catalyst and main risk;
 - Principal limitation.
 
-## 2. Company and earnings structure
+End with one short paragraph explaining the rating. Do not repeat the snapshot
+numbers in the bullets or the paragraph; say what they mean.
 
-Explain:
+## 2. Actual results
 
-- How the company makes money;
-- Main segments;
-- Material geographic or customer exposure;
-- Variables that drive revenue and margins.
+Show a compact table for the latest reported quarter or half: revenue, gross
+margin, operating expenses, operating profit, operating margin, net income,
+diluted EPS and operating cash flow, with QoQ and YoY changes. Add a short
+guidance-versus-actual block: the next-period guidance, what has been delivered
+so far, and whether the run-rate is on track. Separate one-offs and accounting
+items from recurring performance. Do not describe the company's history or
+product portfolio here.
 
-## 3. Latest results and operating drivers
+## 3. Industry and product drivers
 
-Discuss only the material drivers of:
+In two or three sentences, state what the company sells and how it earns money.
+Then show a driver table:
 
-- Revenue;
-- Margins;
-- Net income;
-- Cash flow;
-- Guidance.
+| Driver | Latest evidence | Forecast impact | Source class |
+|---|---|---|---|
 
-Separate company-confirmed explanations from analyst interpretation.
+Cover only material drivers: volume, price and mix, product ramps, supply and
+capacity, competition, customer concentration and any regulatory constraint.
+Use COMPANY_ACTUAL, COMPANY_GUIDANCE, EXTERNAL_ESTIMATE, ANALYST_ASSUMPTION or
+DERIVED for every row. End with a short "Disclosure gaps" paragraph: what the
+company does not disclose and how that limits the forecast. Do not write a
+generic industry essay.
 
-## 4. Management guidance and expectations
+## 4. Forecast and bridges
 
-Show:
+Show the annual forecast table: revenue, gross margin, operating profit,
+operating margin, net income, diluted EPS and free cash flow for the historical
+year and each forecast year. Use ranges where point precision is not supportable.
 
-- Guidance;
-- Available consensus;
-- Key assumptions embedded in each;
-- Any material conflicts or missing data.
+Then the assumptions table:
 
-## 5. Independent forecast
+| Driver | Assumption | Range | Source class | Evidence | Affected line |
+|---|---|---|---|---|---|
 
-Provide annual and, where decision-relevant and supportable, quarterly or
-half-year estimates.
+Then the bridges. Every bridge must start from a stated base, show each driver's
+contribution, and reconcile to the forecast table:
 
-For each forecast period, explain the key assumptions.
+- Revenue bridge: base -> volume -> price/mix -> new products -> capacity -> FX -> total.
+- Operating-profit and EPS bridge: revenue -> gross profit -> operating expenses
+  -> operating profit -> non-operating items -> tax -> net income -> diluted EPS.
 
-Use ranges where point precision is not supportable.
+Quantify every line. If a line cannot be quantified, write "not quantified" and
+explain why; do not silently omit it. Label residuals. Show the arithmetic and
+mark computed totals with [[computed: ...]]. Do not repeat the driver narrative
+from section 3; reference the row.
 
-## 6. Forecast bridges
+## 5. Cash flow and inventory
 
-Present only economically meaningful bridges.
+Show a cash-flow and working-capital table for the latest period and the forecast
+year:
 
-Separate:
+| Item | Period | Formula/source |
+|---|---:|---|
 
-- Volume;
-- Price;
-- Mix;
-- Currency;
-- Capacity;
-- Utilization;
-- Costs;
-- Depreciation;
-- Operating expenses;
-- Non-operating items;
-- Tax;
-- Share count.
+Include operating cash flow, capital expenditure (PP&E and intangibles), free cash
+flow, FCF conversion, inventory, inventory days, DSO, DPO, cash conversion cycle,
+gross debt, leases, cash and equivalents, and net cash or debt. Use:
 
-Label residuals honestly.
+- FCF = operating cash flow - capital expenditure.
+- FCF conversion = FCF / net income.
+- Inventory days = average inventory / cost of goods sold x period days.
+- DSO = average receivables / revenue x period days.
+- DPO = average payables / cost of goods sold x period days.
+- CCC = DSO + inventory days - DPO.
+- Net debt = gross debt + leases - cash and equivalents. If material financial
+  investments are held, show them separately and state whether they are treated
+  as cash.
 
-## 7. Consensus and variant perception
+Use filed statements when vendor cash-flow tools return no data; if neither is
+available, say so and do not estimate. Explain whether working capital is a
+benign pre-build or a warning, and tie the inventory risk to the catalyst or
+invalidation in section 8.
 
-State:
+## 6. Consensus and variant view
 
-- Where the forecast differs;
-- Why it differs;
-- Evidence required to confirm it;
-- Evidence that would invalidate it.
+Show a compact table comparing company guidance, available consensus and your
+forecast for the material annual metrics:
 
-If there is no material difference, say so directly.
+| Metric | Guidance | Consensus | Our forecast | Difference |
+|---|---:|---:|---:|---:|
 
-## 8. Cash flow and balance sheet
+State where the forecast differs, why, and what evidence would confirm or
+invalidate the difference. If there is no consensus table, say so and compare
+with the available broker views; do not invent consensus. If there is no material
+edge, say that directly. Do not repeat the near-term guidance table from section
+2.
 
-Analyze:
+## 7. Valuation
 
-- Operating-cash-flow quality;
-- Working capital;
-- Capital expenditure;
-- Free cash flow;
-- Funding;
-- Net cash or debt;
-- Capital allocation;
-- Material commitments.
+Show the valuation table: method, multiple or discount rate, forecast period,
+share basis, value or range, and source class. Include P/E, P/FCF and, where
+supported, EV/EBITDA. State why the selected method fits the business model and
+capital structure. Give the fair-value range and a compact bear/base/bull table
+with revenue, EPS, multiple and implied value; label every multiple as an analyst
+assumption unless the model supplies it. Include the principal sensitivities and
+what would re-rate or de-rate the stock. Do not restate the Executive snapshot
+verbatim; show the calculation and the reasoning. Do not add technical analysis.
 
-## 9. Valuation
+## 8. Catalysts, risks
 
-State:
+Show a catalyst table with the date or window, event, metric or threshold, and
+why it matters. Show a risk table with the risk, impact, evidence and
+invalidation or mitigant. Distinguish business, forecast, balance-sheet,
+cash-flow, valuation and regulatory or geopolitical risk; do not use generic
+language that could apply to any company. End with the few monitoring indicators
+and the observable confirmation and invalidation conditions.
 
-- Selected methods;
-- Forecast basis;
-- Share basis;
-- Enterprise-value adjustments;
-- Key valuation assumptions;
-- Fair-value range or rounded target;
-- Sensitivities;
-- Why the selected framework is appropriate.
+After section 8, add a compact Documents cited table mapping each label to its
+document ID. Then append the SEGMENT_EVIDENCE block exactly as specified in
+section 25; it is machine-readable, does not count toward the word budget, and
+must not be mentioned in prose.
 
-## 10. Catalysts within the decision horizon
-
-List only catalysts that are:
-
-- Identifiable;
-- Time-relevant;
-- Capable of changing earnings expectations, valuation or confidence.
-
-## 11. Risks and invalidation conditions
-
-Distinguish:
-
-- Business risk;
-- Forecast risk;
-- Balance-sheet risk;
-- Cash-flow risk;
-- Valuation risk;
-- Regulatory or geopolitical risk;
-- Thesis invalidation.
-
-Do not use generic risk language that could apply to any company.
-
-## 12. Scenario analysis
-
-Use bear, base and bull cases only when analytically justified.
-
-## 13. Key monitoring indicators
-
-Identify the few operating or financial measures that should be monitored in the
-next reporting periods.
-
-## 14. Summary table
-
-Use:
-
-| Item | Assessment |
-|---|---|
-| Instrument | |
-| Analysis date | |
-| Decision horizon | |
-| Fundamental rating | |
-| Revenue direction | |
-| Earnings direction | |
-| Forecast versus guidance | |
-| Forecast versus consensus | |
-| Cash-flow quality | |
-| Balance-sheet condition | |
-| Valuation | |
-| Main catalyst | |
-| Main risk | |
-| Positive confirmation | |
-| Thesis invalidation | |
-| Principal data limitation | |
-
-Use additional tables only when they materially improve auditability.
+Length and repetition:
+- Target {{report_target_words}} words including tables; hard cap
+  {{report_hard_cap_words}}. The data note, Documents
+  cited table and SEGMENT_EVIDENCE block are excluded.
+- If over budget, cut company history, repeated conclusions and generic risk
+  prose first. Never cut the assumptions, bridges, OCF/FCF calculations or the
+  valuation snapshot.
+- Use tables for the snapshot, results, drivers, assumptions, bridges, cash flow,
+  valuation and catalysts/risks. Do not add a summary table at the end.
+- State each conclusion once. The Executive conclusion is the only summary;
+  later sections provide evidence and calculations, not a restatement.
 
 ============================================================
 24. FINAL QUALITY CHECK
@@ -1334,6 +1332,20 @@ WRITING
 - Numerical comparisons agree with the accompanying figures;
 - Unsupported certainty has been removed.
 
+FORMAT AND LENGTH
+
+- The report uses exactly the eight required sections, in order;
+- The Executive conclusion opens with the P/E and P/FCF valuation snapshot;
+- Each multiple states its period, share basis and MODEL/ANALYST/TRAILING source;
+- Operating cash flow, capex, FCF, FCF conversion and working-capital ratios are
+  shown with formulas;
+- The assumptions table and bridge tables are present and reconcile to the
+  forecast;
+- The report does not add a summary table and does not repeat the Executive
+  conclusion;
+- The report is within the {{report_target_words}}-word target and
+  {{report_hard_cap_words}}-word hard cap.
+
 Correct every identified issue before finalizing.
 
 ============================================================
@@ -1390,9 +1402,13 @@ def _corpus_block() -> str:
     fallback, with the document-typing rules the point-in-time filter needs.
     """
     return (
-        "Three research-corpus tools are available: `list_research_documents`, "
-        "`read_research_document`, and `search_research_documents`. List the "
-        "documents first, then read or search only what you need. "
+        "Four research-corpus tools are available: `list_research_documents`, "
+        "`read_all_research_documents`, `read_research_document`, and "
+        "`search_research_documents`. A bounded digest of every visible document "
+        "in the top-level corpus directory is included below; it is the first pass, "
+        "so no source is silently skipped. Use `read_research_document` for a full "
+        "read of one specific document and `search_research_documents` for a term. "
+        "Be time-aware: do not re-read text already in the digest. "
         "Source hierarchy in force: the research corpus is the primary evidence — "
         "a number stated in a document wins. The vendor statement tools "
         "(get_income_statement and the rest) are a FALLBACK: use them only for a "
@@ -1561,34 +1577,179 @@ def ensure_segment_evidence(llm, report: str, enabled: bool = True):
         retry["valid_after_retry"] = True
         return corrected, retry
     extra = list(corrected.findings) if corrected is not None else []
+    fallback_status = segment_module.infer_limitation_status(
+        evidence.clean_text or report
+    )
+    if fallback_status:
+        fallback = segment_module.SegmentEvidence(
+            facts=[],
+            disclosure_status=fallback_status,
+            source=segment_module.REPORT_LIMITATION,
+            clean_text=evidence.clean_text or report,
+            findings=[
+                "SEGMENT_EVIDENCE fallback: the report explicitly states "
+                f"{fallback_status}; no segment rows were fabricated."
+            ],
+            schema_missing=False,
+            raw={
+                "segment_evidence": [],
+                "segment_disclosure_status": fallback_status,
+            },
+        )
+        retry["valid_after_retry"] = True
+        retry["fallback"] = fallback_status
+        retry["findings"] = list(fallback.findings)
+        return fallback, retry
     segment_module.mark_retry_exhausted(evidence, extra)
     retry["findings"] = list(evidence.findings)
     return evidence, retry
 
 
-def create_fundamentals_analyst(llm, tools=None):
+# The report contract is eight sections; two calls of four sections each keep
+# every heading and halve the prose each call must produce.
+REPORT_HALVES = ((1, 4), (5, 8))
+HALF_INSTRUCTION = (
+    "Write only sections {first} to {last} of the report now, starting with the "
+    "heading for section {first} and stopping after section {last}. Write those "
+    "sections in full, with their tables and calculations. Do not write any "
+    "other section, do not summarise the task, and do not repeat sections "
+    "already written. {continuation}"
+)
+
+
+def write_report_in_halves(prompt, llm, messages) -> str:
+    """Write the report as two smaller calls after a length-limited empty answer.
+
+    A thinking model can spend the whole completion budget on reasoning and
+    return no text. Each half is a smaller ask with its own budget and its own
+    reasoning, so the prose fits under the same limit. A missing section is
+    still completed by the normal section path afterwards.
+    """
+    history = final_history(messages)
+    parts: list[str] = []
+    for first, last in REPORT_HALVES:
+        instruction = HALF_INSTRUCTION.format(
+            first=first,
+            last=last,
+            continuation=(
+                f"Sections 1-{first - 1} are already written; do not repeat them."
+                if first > 1
+                else ""
+            ),
+        )
+        try:
+            result = (prompt | llm).invoke(
+                [*history, HumanMessage(content=instruction)]
+            )
+        except Exception as exc:  # noqa: BLE001 - last chance before fail-closed
+            logger.warning("Writing the report in halves failed: %s", exc)
+            return ""
+        text = message_text(result)
+        if not text.strip():
+            return ""
+        parts.append(text.strip())
+    return "\n\n".join(parts)
+
+
+def create_fundamentals_analyst(llm, tools=None, review_llm=None):
     active_tools = list(tools) if tools is not None else list(TOOLS)
     corpus_enabled = any(tool.name in CORPUS_TOOL_NAMES for tool in active_tools)
 
     def fundamentals_analyst_node(state):
         current_date = str(state.get("trade_date") or "")
-        instrument_context = get_instrument_context_from_state(state)
         ticker = str(state.get("company_of_interest") or "").strip()
         package = (state.get("research_package") or "").strip()
         portfolio_text = str(state.get("portfolio_context") or "")
         horizon = str(state.get("decision_horizon") or "").strip()
+        config = get_config()
 
+        # The report is expensive and corpus-driven. Before resolving identity,
+        # building the digest or calling the model, reuse it only when every
+        # evidence file, the analysis date, the model package and the
+        # prompt-relevant configuration are unchanged. A hit returns the full
+        # report and its structured segment evidence, so the debate and PM see
+        # exactly what a fresh run would have produced.
+        cache_context = None
+        fingerprint = None
+        cache_status = "NOT_APPLICABLE"
+        if corpus_enabled:
+            cache_status = "DISABLED"
+            if fundamentals_cache.enabled(config):
+                try:
+                    from tradingagents.dataflows.vendors.research_corpus import (
+                        corpus_fingerprint,
+                        research_dir_from_env,
+                        resolve_corpus_root,
+                    )
+
+                    root = research_dir_from_env()
+                    if root is not None:
+                        fingerprint = corpus_fingerprint(
+                            resolve_corpus_root(root, ticker), ticker
+                        )
+                        cache_context = fundamentals_cache.context_for_state(
+                            state,
+                            corpus_digest=fingerprint.digest,
+                            corpus_enabled=True,
+                            config=config,
+                        )
+                        cached = fundamentals_cache.load(cache_context, config)
+                        if cached is not None:
+                            logger.info(
+                                "FUNDAMENTALS_CACHE HIT %s",
+                                fundamentals_cache.cache_path(cache_context, config),
+                            )
+                            return {
+                                "messages": [
+                                    AIMessage(
+                                        content=(
+                                            "Fundamentals report reused from the run "
+                                            "cache; the evidence corpus and model inputs "
+                                            "are unchanged."
+                                        )
+                                    )
+                                ],
+                                **cached.as_state(),
+                                "fundamentals_cache_status": "HIT",
+                            }
+                        cache_status = "MISS"
+                        logger.info(
+                            "FUNDAMENTALS_CACHE MISS: %s",
+                            fundamentals_cache.explain_miss(
+                                cache_context, config, fingerprint
+                            ),
+                        )
+                except Exception as exc:  # noqa: BLE001 - cache is optional
+                    cache_status = "MISS"
+                    logger.warning("Fundamentals cache check failed: %s", exc)
+
+        instrument_context = get_instrument_context_from_state(state)
         identity = resolve_instrument_identity(ticker)
         # The profile describes today: on a historical run its classification
         # fields are withheld (same rule as the harness's identity line).
         vintage = is_historical(current_date)
         position, average_cost = position_fields(portfolio_text)
-        config = get_config()
 
         def profile(key: str) -> str:
             if vintage and key in ("exchange", "sector", "industry"):
                 return "null"
             return identity.get(key) or "null"
+
+        corpus_text = "null"
+        if corpus_enabled:
+            try:
+                corpus_text = corpus_digest(
+                    ticker, current_date, max_total_chars=30000
+                )
+            except Exception as exc:  # noqa: BLE001 - a digest failure is a gap, not a crash
+                logger.warning("Corpus digest unavailable: %s", exc)
+                corpus_text = "DATA_UNAVAILABLE: the corpus digest could not be built."
+
+        corpus_index = (
+            fundamentals_review.compact_corpus_index(corpus_text)
+            if corpus_enabled
+            else "null"
+        )
 
         values = {
             "analysis_date": current_date or "null",
@@ -1613,12 +1774,19 @@ def create_fundamentals_analyst(llm, tools=None):
             "risk_tolerance_or_null": "null",
             "available_tools": _tool_schemas(active_tools),
             "research_corpus_description_or_null": _corpus_block() if corpus_enabled else "null",
+            "corpus_digest_or_null": corpus_text,
+            "corpus_index_or_null": corpus_index,
             "verified_model_or_null": _model_block(package) if package else "null",
             "citation_format_or_null": _citation_block() if (corpus_enabled or package) else "null",
-            # The runtime supplies no rating vocabulary: Section 21's default
-            # (Positive/Neutral/Negative) governs.
-            "rating_vocabulary_or_null": "null",
+            # The vocabulary is a config value: the analyst must never describe
+            # a missing runtime input to a reader.
+            "rating_vocabulary_or_null": str(
+                config.get("fundamental_rating_vocabulary")
+                or "Positive, Neutral, Negative"
+            ),
             "report_language_or_null": str(config.get("output_language") or "English"),
+            "report_target_words": f"{fundamentals_review.REPORT_TARGET_WORDS:,}",
+            "report_hard_cap_words": f"{fundamentals_review.REPORT_HARD_CAP_WORDS:,}",
         }
 
         system_message = fill_placeholders(TEMPLATE, values) + get_language_instruction()
@@ -1655,6 +1823,331 @@ def create_fundamentals_analyst(llm, tools=None):
         prompt = prompt.partial(instrument_context=instrument_context)
 
         result, report = take_turn(prompt, llm, active_tools, state["messages"])
+        draft_report = report
+        # A tool-call turn is not the analyst's report. Let the graph run the
+        # tools and call this node again; reviewing an empty draft here was the
+        # bug that made the reviewer return INVALID before the analyst had
+        # written anything.
+        if getattr(result, "tool_calls", None):
+            return {"messages": [result]}
+
+        # A thinking model can spend the whole completion budget on reasoning
+        # and return no text. Two smaller write-ups each get a fresh budget, so
+        # reasoning cannot consume the prose as well. This is the last attempt
+        # before the run fails closed, so it runs for any empty answer.
+        if not report.strip():
+            logger.warning(
+                "Fundamentals report was empty (finish_reason=%s); writing it "
+                "as two halves.",
+                finish_reason(result) or "unknown",
+            )
+            report = write_report_in_halves(prompt, llm, state["messages"])
+            draft_report = report
+
+        # A provider can end a long tool history with an empty final message.
+        # That is an analyst failure, not a reviewer finding: fail here with a
+        # clear message instead of sending a blank draft to three review calls.
+        if not report.strip():
+            analyst_model = str(config.get("quick_think_llm") or "unknown")
+            raise fundamentals_review.FundamentalsReviewError(
+                "The Fundamentals Analyst returned an empty report; the research "
+                "team and decision are withheld. This is an analyst-model "
+                "failure, not a reviewer failure; retry the run or choose a "
+                "model that returns report text after tool use.",
+                "**Status:** EMPTY_REPORT\n"
+                f"**Analyst model:** {analyst_model}\n\n"
+                "The Fundamentals Analyst returned no report text after its "
+                "final turn. The reviewer was not run because there was no "
+                "draft to review.\n",
+            )
+
+        # The reviewer and the debate must never receive a partial report.
+        # Complete only the missing sections, then revalidate. If the writer
+        # cannot complete it, fail closed rather than pass a partial report on.
+        completed_draft = False
+        for _ in range(2):
+            missing = fundamentals_review.missing_sections(report)
+            if not missing:
+                break
+            completed = fundamentals_review.complete_missing_sections(
+                llm,
+                report,
+                values,
+                missing,
+            )
+            if not completed.strip():
+                continue
+            merged = fundamentals_review.merge_sections(report, completed)
+            if merged != report:
+                report = merged
+                completed_draft = True
+        missing = fundamentals_review.missing_sections(report)
+        if missing:
+            missing_text = ", ".join(
+                f"Section {number} ({title})" for number, title in missing
+            )
+            raise fundamentals_review.FundamentalsReviewError(
+                "INCOMPLETE_REPORT: the Fundamentals report is missing "
+                f"{missing_text}; the research team and decision are withheld.",
+            )
+        draft_report = report
+
+        review_status = "DISABLED"
+        review_model = ""
+        review_markdown = ""
+        review_mode = ""
+        findings = ""
+        review_response = ""
+        dossier = ""
+        pre_mode = ""
+        review_enabled = bool(
+            review_llm is not None
+            and corpus_enabled
+            and config.get("fundamentals_review_enabled")
+        )
+        if (
+            corpus_enabled
+            and config.get("fundamentals_review_enabled")
+            and review_llm is None
+        ):
+            raise fundamentals_review.FundamentalsReviewError(
+                "Fundamentals review is enabled but no reviewer model was "
+                "configured; the research team and decision are withheld."
+            )
+        if review_enabled:
+            reviewer_provider = str(
+                config.get("fundamentals_review_provider")
+                or config.get("deep_think_provider")
+                or config.get("llm_provider")
+                or ""
+            )
+            reviewer_model = str(
+                config.get("fundamentals_review_llm")
+                or config.get("deep_think_llm")
+                or ""
+            )
+            review_model = (
+                f"{reviewer_provider}/{reviewer_model}"
+                if reviewer_provider
+                else reviewer_model
+            )
+            review_rounds = max(
+                1,
+                min(
+                    3,
+                    int(config.get("fundamentals_review_max_tool_rounds") or 6),
+                ),
+            )
+            pre_read_rounds = max(
+                1,
+                min(
+                    4,
+                    int(config.get("fundamentals_review_max_tool_rounds") or 6),
+                ),
+            )
+            attempts = max(
+                1, int(config.get("fundamentals_review_attempts") or 3)
+            )
+            for attempt in range(attempts):
+                try:
+                    dossier, pre_mode = fundamentals_review.run_pre_read(
+                        review_llm,
+                        active_tools,
+                        values,
+                        max_rounds=pre_read_rounds,
+                        tool_state={"ticker": ticker, "trade_date": current_date},
+                    )
+                except Exception as exc:  # noqa: BLE001 - review is advisory
+                    logger.warning("Fundamentals pre-read failed: %s", exc)
+                    dossier = ""
+                    pre_mode = "ERROR"
+                if dossier.strip() and not fundamentals_review.is_invalid_pre_read(
+                    dossier
+                ):
+                    break
+                if dossier.strip():
+                    logger.warning(
+                        "Fundamentals pre-read attempt %s returned no dossier; "
+                        "discarding it.",
+                        attempt + 1,
+                    )
+                dossier = ""
+            if not dossier.strip():
+                logger.warning(
+                    "No usable Fundamentals pre-read dossier; the review will use "
+                    "the draft and the corpus index."
+                )
+
+            findings = ""
+            review_mode = ""
+            valid_review = False
+            for attempt in range(attempts):
+                try:
+                    findings, review_mode = fundamentals_review.run_review(
+                        review_llm,
+                        active_tools,
+                        values,
+                        report,
+                        dossier,
+                        max_rounds=review_rounds,
+                        tool_state={"ticker": ticker, "trade_date": current_date},
+                    )
+                except Exception as exc:  # noqa: BLE001 - review is advisory
+                    logger.warning(
+                        "Fundamentals review attempt %s failed: %s", attempt + 1, exc
+                    )
+                    findings = ""
+                    review_mode = "ERROR"
+                review_mode = f"{pre_mode or 'PRE_READ'}->{review_mode}"
+                if (
+                    findings.strip()
+                    and not review_mode.endswith("ERROR")
+                    and fundamentals_review.is_usable_review(findings)
+                ):
+                    valid_review = True
+                    break
+                if attempt < attempts - 1:
+                    logger.warning(
+                        "Fundamentals review attempt %s was not usable; retrying.",
+                        attempt + 1,
+                    )
+
+            review_status = "REVIEW_FAILED"
+            review_markdown = fundamentals_review.diagnostics(
+                review_status,
+                review_model,
+                findings,
+                review_response,
+                review_mode,
+                dossier,
+            )
+            if not valid_review:
+                logger.warning(
+                    "Fundamentals reviewer did not produce a usable review "
+                    "(%s; %s); continuing with the analyst draft and a visible "
+                    "qualification.",
+                    review_status,
+                    review_model or "no model",
+                )
+            elif not fundamentals_review.has_findings(findings):
+                review_status = "PASS"
+            else:
+                for attempt in range(attempts):
+                    try:
+                        revised, revision_mode = fundamentals_review.run_revision(
+                            llm,
+                            active_tools,
+                            values,
+                            report,
+                            findings,
+                            max_rounds=fundamentals_review.REVISION_MAX_TOOL_ROUNDS,
+                            tool_state={"ticker": ticker, "trade_date": current_date},
+                        )
+                    except Exception as exc:  # noqa: BLE001 - keep the draft
+                        logger.warning(
+                            "Fundamentals revision attempt %s failed: %s",
+                            attempt + 1,
+                            exc,
+                        )
+                        revised = ""
+                        revision_mode = "ERROR"
+
+                    if revision_mode:
+                        review_mode = f"{review_mode}->{revision_mode}"
+                    clean = ""
+                    problems = []
+                    if revised.strip():
+                        clean, review_response = fundamentals_review.strip_review_response(
+                            revised
+                        )
+                        problems = fundamentals_review.validate_report(clean)
+                        if clean and problems and all(
+                            problem.startswith("report is ") for problem in problems
+                        ):
+                            trimmed = fundamentals_review.trim_report(clean)
+                            if trimmed and not fundamentals_review.validate_report(
+                                trimmed
+                            ):
+                                clean = trimmed
+                                problems = []
+                    if clean and not problems:
+                        report = clean
+                        review_status = (
+                            "UNRESOLVED"
+                            if fundamentals_review.rejects_blocking(
+                                review_response, findings
+                            )
+                            else "REVISED"
+                        )
+                        break
+                    if problems:
+                        logger.warning(
+                            "Fundamentals revision attempt %s rejected: %s",
+                            attempt + 1,
+                            "; ".join(problems),
+                        )
+                    if attempt < attempts - 1:
+                        logger.warning(
+                            "Fundamentals revision attempt %s was not usable; retrying.",
+                            attempt + 1,
+                        )
+                else:
+                    review_status = "REVISION_FAILED"
+                    review_markdown = fundamentals_review.diagnostics(
+                        review_status,
+                        review_model,
+                        findings,
+                        review_response,
+                        review_mode,
+                        dossier,
+                    )
+                    logger.warning(
+                        "Fundamentals revision did not produce a usable final "
+                        "report (%s; %s); continuing with the analyst draft and a "
+                        "visible qualification.",
+                        review_status,
+                        review_model or "no model",
+                    )
+
+            review_markdown = fundamentals_review.diagnostics(
+                review_status,
+                review_model,
+                findings,
+                review_response,
+                review_mode,
+                dossier,
+            )
+
+        # Final completeness gate: a revision can still drop a section after the
+        # draft was complete. Complete it once more; if it still fails, no
+        # debate/RM/PM sees a partial report.
+        if fundamentals_review.missing_sections(report):
+            for _ in range(2):
+                missing = fundamentals_review.missing_sections(report)
+                if not missing:
+                    break
+                completed = fundamentals_review.complete_missing_sections(
+                    llm,
+                    report,
+                    values,
+                    missing,
+                )
+                if not completed.strip():
+                    continue
+                merged = fundamentals_review.merge_sections(report, completed)
+                if merged != report:
+                    report = merged
+                    completed_draft = True
+            missing = fundamentals_review.missing_sections(report)
+            if missing:
+                missing_text = ", ".join(
+                    f"Section {number} ({title})" for number, title in missing
+                )
+                raise fundamentals_review.FundamentalsReviewError(
+                    "INCOMPLETE_REPORT: the Fundamentals report is missing "
+                    f"{missing_text} after review; the research team and "
+                    "decision are withheld.",
+                )
 
         evidence, retry = ensure_segment_evidence(
             llm,
@@ -1667,13 +2160,44 @@ def create_fundamentals_analyst(llm, tools=None):
                 "valid after retry" if retry.get("valid_after_retry") else "still invalid",
                 retry.get("reason"),
             )
+        if cache_context is not None and review_status not in {
+            "REVIEW_FAILED",
+            "REVISION_FAILED",
+        }:
+            saved = fundamentals_cache.save(
+                cache_context,
+                config,
+                report=evidence.clean_text,
+                segment_evidence=json.dumps(evidence.to_dict()),
+                segment_evidence_source=evidence.source,
+                segment_evidence_schema_missing=evidence.schema_missing,
+                segment_evidence_retry=json.dumps(retry),
+                corpus_fingerprint=fingerprint,
+                review_status=review_status,
+                review_model=review_model,
+                review_markdown=review_markdown,
+            )
+            cache_status = "MISS_SAVED" if saved is not None else "MISS_NOT_SAVED"
+            if saved is not None:
+                logger.info("FUNDAMENTALS_CACHE SAVED %s", saved)
+        message = result
+        if (
+            report != draft_report
+            or completed_draft
+            or review_status in {"REVISED", "UNRESOLVED"}
+        ):
+            message = AIMessage(content=evidence.clean_text)
         return {
-            "messages": [result],
+            "messages": [message],
             "fundamentals_report": evidence.clean_text,
             "segment_evidence": json.dumps(evidence.to_dict()),
             "segment_evidence_source": evidence.source,
             "segment_evidence_schema_missing": evidence.schema_missing,
             "segment_evidence_retry": json.dumps(retry),
+            "fundamentals_cache_status": cache_status,
+            "fundamentals_review_status": review_status,
+            "fundamentals_review_model": review_model,
+            "fundamentals_review": review_markdown,
         }
 
     return fundamentals_analyst_node

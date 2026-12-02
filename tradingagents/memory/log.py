@@ -70,7 +70,13 @@ class TradingMemoryLog:
                     kept.append(block)
                     continue
                 if _decision_text(block):
-                    return       # this run was already recorded
+                    if first.rstrip().endswith("pending]"):
+                        # A same-date re-run supersedes an earlier attempt that
+                        # never settled. The last pending decision is the one
+                        # the state log and the report carry; keeping the first
+                        # made a blocked attempt teach later runs instead.
+                        continue
+                    return       # a settled run was already recorded
                 # A placeholder with nothing to reflect on does not block a real entry.
             rating = rating or parse_rating(final_trade_decision)
             tag = f"[{trade_date} | {ticker} | {rating} | pending]"

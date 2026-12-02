@@ -1,10 +1,14 @@
 import json
+import logging
 
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
 from tradingagents.agents.analysts.turn import take_turn
 from tradingagents.agents.context import get_instrument_context_from_state, get_language_instruction
 from tradingagents.agents.tools import get_indicators, get_stock_data, get_verified_market_snapshot
+from tradingagents.dataflows import relative_momentum
+
+logger = logging.getLogger(__name__)
 
 # The tools this analyst is offered; its tool node is built from the same tuple.
 TOOLS = (
@@ -59,6 +63,22 @@ def create_market_analyst(llm):
     def market_analyst_node(state):
         current_date = state["trade_date"]
         instrument_context = get_instrument_context_from_state(state)
+
+        # Optional point-in-time relative momentum: target vs its local index.
+        # The block is deterministic and advisory; a missing benchmark or a
+        # non-Bloomberg price chain means no block at all, not a failed run.
+        relative = None
+        try:
+            if relative_momentum.enabled():
+                relative = relative_momentum.compute_relative_momentum(
+                    state.get("company_of_interest") or "", current_date
+                )
+                if relative is not None:
+                    block = relative.prompt_block()
+                    if block:
+                        instrument_context = instrument_context + "\n\n" + block
+        except Exception as exc:  # noqa: BLE001 - optional context must not end the run
+            logger.warning("Relative momentum unavailable: %s", exc)
 
         # Every placeholder is filled from the run; anything the workflow does
         # not carry says so, and the template's own fallbacks take over.
@@ -152,6 +172,35 @@ from those values must be checked. Do not claim historical predictive success
 without supplied validation evidence.
 
 
+MARKET-RELATIVE MOMENTUM
+
+If a RELATIVE MOMENTUM block is present, it is a deterministic snapshot for the
+completed session named there. Use it only for timing and cross-sectional
+context; it never changes the fundamental rating, fair value or target.
+
+- Name the benchmark and the as-of session. A return without both is not evidence.
+- Report raw excess return and beta-adjusted excess return separately:
+  raw excess = stock return - benchmark return;
+  beta-adjusted excess = stock return - (beta x benchmark return).
+- State the beta window, the number of common returns and R2. If beta is
+  unavailable, negative, or based on too few observations, report the
+  beta-adjusted figure as unavailable rather than forcing a number.
+- Beta-adjusted excess is a heuristic, not a regression alpha and not a
+  probability. If a reader expects the market label "beta-adjusted alpha", use
+  it once as "beta-adjusted alpha (heuristic)" and state that it is stock return
+  minus beta times benchmark return, not a regression intercept.
+- A high-beta stock can rise with negative beta-adjusted excess; a low-beta stock
+  can fall with positive beta-adjusted excess. State both.
+- If the block's as-of session differs from the controlling price date, say so;
+  do not present the relative return as if it ended on the controlling close.
+- These are price returns, split-adjusted, with no dividends and no FX
+  conversion. Do not describe them as total returns.
+- Do not infer institutional accumulation, intent or a catalyst from relative
+  strength.
+- Do not treat relative momentum as another indicator vote: it answers whether
+  the move is stock-specific or market-wide, not whether the absolute trend is up.
+
+
 INDICATOR SELECTION
 
 Begin with the decision question and price structure, not the indicator catalogue.
@@ -207,6 +256,10 @@ DECISION LOGIC
 
 State the current technical condition first. Identify the main evidence supporting
 it and the strongest conflicting evidence.
+
+Relative momentum can confirm or contradict the absolute trend. If it contradicts,
+state both and do not force a single narrative. A stock can outperform a falling
+market and still be in a downtrend; a relative leader is not automatically a buy.
 
 Distinguish stabilization, initial repair and broader trend reversal when relevant.
 Do not force every report into all three categories.
@@ -278,6 +331,13 @@ Use these sections:
 5. Investment implication
    Timing and risk implications, clearly separated from fundamental valuation.
 
+If a RELATIVE MOMENTUM block is present, include one compact table:
+
+| Window | Stock | Benchmark | Raw excess | Beta | Beta-adjusted excess |
+
+Use the completed-session date and name the benchmark. Do not repeat the full
+block; the evidence ids are already generated.
+
 Mention material data limitations prominently.
 Avoid repeating the same conclusion in multiple sections.
 Do not expose internal debate transcripts or speculative narratives.
@@ -289,6 +349,13 @@ JSON array. Every item is one falsifiable reading, using these exact ids only:
 tech_close_below_10ema, tech_close_above_10ema, tech_close_below_50sma,
 tech_close_above_50sma, tech_close_below_200sma, tech_close_above_200sma,
 tech_macd_negative, tech_macd_positive, tech_atr_elevated.
+
+The relative-momentum ids are generated from the RELATIVE MOMENTUM block:
+tech_excess_return_5d/1m/3m/6m_above/below and
+tech_beta_adjusted_excess_5d/1m/3m/6m_above/below. They are already in the
+verified evidence list; cite them in prose, but do not add them to your JSON
+array. The 1-month, 3-month and 6-month windows are the same relative trend at
+different horizons: do not count them as independent votes.
 Each item: {{"evidence_id": "...", "metric": "...", "observed_value": <number>,
 "comparison_value": <number>, "direction": "below|above|negative|positive",
 "timeframe": "...", "source_refs": ["market_data:YYYY-MM-DD"], "supports_action": true|false}}.
@@ -308,6 +375,11 @@ Before responding, check:
 - Are triggers supplied rules or clearly labeled heuristics?
 - Is the decision horizon consistent?
 - Is the conclusion stronger than the evidence warrants?
+- Did you name the benchmark and the return window if relative momentum was used?
+- Did you use the same completed session as the controlling price?
+- Did you call beta-adjusted excess "alpha" without a caveat?
+- Did you state the beta window, observations and R2?
+- Did you let relative momentum change the rating or fair value?
 - Has technical analysis improperly changed fundamental value?
 
 Correct any issue before finalizing.
@@ -339,7 +411,20 @@ Correct any issue before finalizing.
 
         from tradingagents.research import technical
 
-        report, evidence = technical.parse(report)
+        report, evidence = technical.parse(
+            report, reference_price=state.get("research_price") or None
+        )
+
+        relative_items = []
+        if relative is not None:
+            try:
+                relative_items = relative.evidence_items()
+            except Exception as exc:  # noqa: BLE001 - evidence is optional
+                logger.warning("Relative-momentum evidence unavailable: %s", exc)
+        # The block is deterministic; its items win over a model re-statement.
+        relative_ids = {item.evidence_id for item in relative_items}
+        evidence = [item for item in evidence if item.evidence_id not in relative_ids]
+        evidence = list(evidence) + relative_items
 
         return {
             "messages": [result],

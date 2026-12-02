@@ -153,7 +153,7 @@ def test_a_saved_report_is_an_output_not_evidence(tmp_path):
     (root / "1_analysts" / "fundamentals.md").write_text(FILING, encoding="utf-8")
     (root / "complete_report.html").write_text("<html>analysis</html>", encoding="utf-8")
 
-    store = CorpusStore(root, "5803.T")
+    store = CorpusStore(root, "5803.T", recursive=True)
     visible = {r.storage_path for r in store.list_documents("2026-10-30")}
     assert "1_analysts/fundamentals.md" not in visible
     assert "complete_report.html" not in visible
@@ -163,6 +163,26 @@ def test_a_saved_report_is_an_output_not_evidence(tmp_path):
     assert quality["complete_report.html"] == "reference_output"
     # the real evidence is untouched
     assert "Fujikura Earnings Call 2026807.md" in visible
+
+
+def test_a_supplied_corpus_reads_only_its_own_directory(tmp_path):
+    """The supplied directory is the whole evidence set; subfolders are not read."""
+    root = _corpus(tmp_path)
+    nested = root / "subdir"
+    nested.mkdir()
+    (nested / "nested_filing.md").write_text(FILING, encoding="utf-8")
+
+    records = {r.storage_path for r in scan_corpus(root, "5803.T")}
+    assert "Fujikura Financial Results 2026514.md" in records
+    assert "subdir/nested_filing.md" not in records
+
+    store = CorpusStore(root, "5803.T")
+    assert all("/" not in record.storage_path for record in store.records)
+
+    recursive = {
+        r.storage_path for r in scan_corpus(root, "5803.T", recursive=True)
+    }
+    assert "subdir/nested_filing.md" in recursive
 
 
 def test_reference_output_cannot_be_read_into_an_analysis(tmp_path):
@@ -360,3 +380,37 @@ def test_missing_docs_extra_names_the_fix():
 
     with pytest.raises(CorpusError, match=r"tradingagents\[docs\]"):
         raise _missing("docs", "pypdf")
+
+def test_corpus_integrity_flags_a_document_that_cannot_be_extracted(tmp_path):
+    root = tmp_path / "corpus"
+    root.mkdir()
+    (root / "readable.md").write_text(FILING, encoding="utf-8")
+    (root / "broken.pdf").write_bytes(b"not a pdf")
+    store = CorpusStore(root, "TEST")
+    issues = store.integrity_issues()
+    assert any("broken.pdf" in issue for issue in issues)
+    assert not any("readable.md" in issue for issue in issues)
+
+
+def test_corpus_integrity_is_clean_for_readable_documents(tmp_path):
+    store = CorpusStore(_corpus(tmp_path), "5803.T")
+    assert store.integrity_issues() == []
+
+def test_the_analyst_reads_every_top_level_document(monkeypatch, tmp_path):
+    import tradingagents.agents.tools as tool_module
+
+    root = _corpus(tmp_path)
+    nested = root / "subdir"
+    nested.mkdir()
+    (nested / "nested_notes.md").write_text(FILING, encoding="utf-8")
+    monkeypatch.setenv("TRADINGAGENTS_RESEARCH_DIR", str(root))
+
+    digest = tool_module.read_all_research_documents.func(
+        ticker="5803.T", trade_date="2026-11-04"
+    )
+
+    assert "CORPUS DIGEST" in digest
+    assert "doc-5803.T-fujikura-financial-results-2026514" in digest
+    assert "doc-5803.T-fujikura-earnings-call-2026807" in digest
+    assert "doc-5803.T-nomura-quick-note" in digest
+    assert "nested_notes.md" not in digest

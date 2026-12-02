@@ -357,6 +357,26 @@ def render_trader_proposal(proposal: TraderProposal) -> str:
 # ---------------------------------------------------------------------------
 
 
+class RatingChangeTrigger(BaseModel):
+    """A structured condition that would change the rating.
+
+    ``metric`` must be an observable input (revenue, margin, cash flow, a
+    technical level, a disclosed event), never a valuation output. The
+    comparator and threshold make the trigger testable.
+    """
+
+    direction: Literal["UPGRADE", "DOWNGRADE"]
+    metric: str
+    comparator: Literal[
+        "BELOW", "ABOVE", "FALLS_BELOW", "RISES_ABOVE", "EQUALS"
+    ] = "BELOW"
+    threshold: float
+    unit: str = ""
+    period: str = ""
+    rationale: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
 class PortfolioDecision(BaseModel):
     """Structured output produced by the Portfolio Manager.
 
@@ -463,6 +483,8 @@ class PortfolioDecision(BaseModel):
         "APPLICABLE", "ALREADY_AT_LOWEST_RATING", "NOT_ASSESSED"
     ] = "NOT_ASSESSED"
     evidence_to_downgrade: list[str] | None = None
+    # Structured, testable conditions; a valuation output cannot be the metric.
+    rating_change_triggers: list[RatingChangeTrigger] = Field(default_factory=list)
     # The resolution contract: which price and valuation control, what entry is
     # proposed, and how an entry above fair value is justified.
     controlling_price: float | None = None
@@ -513,6 +535,27 @@ def _fmt_value(value: float) -> str:
     return f"{value:,.0f}" if float(value).is_integer() else f"{value:,.2f}"
 
 
+class DecisionCompletion(BaseModel):
+    """The fields a completion retry may fill, and nothing else.
+
+    The retry exists because a decision can leave optional fields empty. Asking
+    for the whole decision again competes with the narrative for the output
+    budget, so only the missing fields are requested, in their own types.
+    """
+
+    fair_value_base: float | None = None
+    earnings_revision_view: str | None = None
+    position_size_constraint: str | None = None
+    technical_timing: TimingView | None = None
+    new_investor_action: NewInvestorAction | None = None
+    existing_holder_action: HolderAction | None = None
+    forecast_revision_triggers: list[DecisionTrigger] = Field(default_factory=list)
+    rating_review_triggers: list[DecisionTrigger] = Field(default_factory=list)
+    thesis_invalidation_triggers: list[DecisionTrigger] = Field(default_factory=list)
+    upgrade_evidence: list[str] = Field(default_factory=list)
+    downgrade_evidence: list[str] = Field(default_factory=list)
+
+
 def render_pm_decision(decision: PortfolioDecision) -> str:
     """Render a PortfolioDecision back to the markdown shape the rest of the system expects.
 
@@ -532,20 +575,35 @@ def render_pm_decision(decision: PortfolioDecision) -> str:
     # so a reader cannot tell "no target" from "target not reported". A verified
     # model publishes a range, so a range is a complete answer, not a missing point.
     low, base, high = decision.fair_value_low, decision.fair_value_base, decision.fair_value_high
+    valid_range = bool(
+        low is not None
+        and high is not None
+        and float(low) > 0
+        and float(high) >= float(low)
+    )
     if decision.price_target is not None:
         parts.extend(["", f"**Price Target**: {decision.price_target}"])
-    elif low is not None and high is not None:
-        centre = _fmt_value(base) if base is not None else "base not stated"
+    elif valid_range:
+        # A range is complete without a separately stated base: the band midpoint
+        # is the model's central value. Never publish a "not stated" placeholder
+        # beside a range the run actually has.
+        centre = _fmt_value(
+            base if base is not None else (float(low) + float(high)) / 2
+        )
         parts.extend(
-            ["", f"**Fair Value**: {_fmt_value(low)}–{_fmt_value(high)} (base {centre})"]
+            [
+                "",
+                f"**Fair Value**: {_fmt_value(low)}\u2013{_fmt_value(high)} "
+                f"(base {centre})",
+            ]
         )
     else:
         parts.extend(["", "**Price Target**: not provided"])
     status = decision.valuation_status
-    if status is None:
+    if status is None or (status == ValuationStatus.RANGE and not valid_range):
         if decision.price_target is not None:
             status = ValuationStatus.POINT_TARGET
-        elif low is not None and high is not None:
+        elif valid_range:
             status = ValuationStatus.RANGE
         else:
             status = ValuationStatus.UNAVAILABLE
@@ -599,6 +657,15 @@ def render_pm_decision(decision: PortfolioDecision) -> str:
             "**Evidence that would downgrade further**: "
             + "; ".join(decision.evidence_to_downgrade),
         ])
+    if decision.rating_change_triggers:
+        parts.extend(["", "**Rating-change triggers**:"])
+        for trigger in decision.rating_change_triggers:
+            parts.append(
+                f"- {trigger.direction}: {trigger.metric} {trigger.comparator} "
+                f"{_fmt_value(trigger.threshold)}"
+                + (f" ({trigger.period})" if trigger.period else "")
+                + (f" — {trigger.rationale}" if trigger.rationale else "")
+            )
     sources = {
         "low": decision.controlling_low_source_id,
         "base": decision.controlling_base_source_id,

@@ -1,4 +1,4 @@
-"""CLI config precedence (#976, #977).
+﻿"""CLI config precedence (#976, #977).
 
 An explicit environment override for the debate/risk round counts, or the
 checkpoint flag, must win over the interactive research-depth selection — the CLI
@@ -117,3 +117,4 @@ def test_a_tier_s_thinking_setting_survives_a_main_provider_that_has_none(monkey
                                     checkpoint=None)
     assert (cfg["openai_reasoning_effort"], cfg["anthropic_effort"], cfg["google_thinking_level"]) == \
         ("high", "low", "high")
+

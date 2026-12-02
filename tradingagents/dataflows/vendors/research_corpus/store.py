@@ -109,17 +109,24 @@ class CorpusStore:
         *,
         exclude: tuple[str, ...] = (),
         refresh: bool = True,
+        recursive: bool = False,
     ):
         self.root = _resolve_root(root)
         self.ticker = ticker
         self._exclude = exclude
+        self._recursive = recursive
         self._records: list[DocumentRecord] = []
         self._text: dict[str, ExtractedText] = {}
         if refresh or not self._records:
             self.refresh()
 
     def refresh(self) -> list[DocumentRecord]:
-        self._records = scan_corpus(self.root, self.ticker, exclude=self._exclude)
+        self._records = scan_corpus(
+            self.root,
+            self.ticker,
+            exclude=self._exclude,
+            recursive=self._recursive,
+        )
         self._text.clear()
         return self._records
 
@@ -176,6 +183,27 @@ class CorpusStore:
             and record.date_precision != "unknown"
             and (_effective_date(record) or "9999") > cutoff
         ]
+
+    def integrity_issues(self, as_of: str | None = None) -> list[str]:
+        """Evidence documents whose bytes or text cannot be read completely.
+
+        A forecast built from a partial corpus is not a forecast of the corpus
+        the run was given. The check reads every visible evidence document, not
+        just the ones the builder happened to open.
+        """
+        issues: list[str] = []
+        for record in self.list_documents(as_of):
+            if not record.content_hash:
+                issues.append(f"{record.storage_path}: unreadable at scan")
+                continue
+            try:
+                extracted = self.text_of(record.document_id)
+            except Exception as exc:  # noqa: BLE001 - report, do not crash
+                issues.append(f"{record.storage_path}: {exc}")
+                continue
+            if not str(getattr(extracted, "text", "") or "").strip():
+                issues.append(f"{record.storage_path}: no extractable text")
+        return issues
 
     def get(self, document_id: str) -> DocumentRecord:
         for record in self._records:

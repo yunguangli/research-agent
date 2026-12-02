@@ -148,6 +148,16 @@ class TestTradingMemoryLogCore:
         log.store_decision("NVDA", "2026-01-10", DECISION_BUY)
         assert len(log.load_entries()) == 1
 
+    def test_a_later_pending_run_supersedes_an_earlier_blocked_attempt(self, tmp_path):
+        """The last pending decision is the one the report and state log carry."""
+        log = make_log(tmp_path)
+        log.store_decision("NVDA", "2026-01-10", "**Rating**: Buy\n\nblocked attempt")
+        log.store_decision("NVDA", "2026-01-10", "**Rating**: Hold\n\nfinal attempt")
+        entries = log.load_entries()
+        assert len(entries) == 1
+        assert entries[0]["rating"] == "Hold"
+        assert "final attempt" in entries[0]["decision"]
+
     def test_store_decision_idempotent_after_the_entry_resolves(self, tmp_path):
         """A settled entry still blocks a duplicate.
 

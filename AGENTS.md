@@ -1,4 +1,4 @@
-# AGENTS.md
+﻿# AGENTS.md
 
 TradingAgents is a LangGraph multi-agent trading-research framework. The library is
 `tradingagents/`; the interactive CLI is a separate top-level package `cli/`. Both are
@@ -49,20 +49,51 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
 - Add a new env override only to `_ENV_OVERRIDES` in `tradingagents/default_config.py`.
   OpenAI-compatible providers register in `OPENAI_COMPATIBLE_PROVIDERS`
   (`llm_clients/openai_client.py`); picker model lists live in `llm_clients/model_catalog.py`.
-- Where run artifacts live — report folders, model specs, corpus manifest, cache, memory
-  log — is mapped in `docs/WHERE_THINGS_ARE.md`. `python -m tradingagents.research paths
+- Reasoning effort has one provider-neutral default (`reasoning_effort`, env
+  `TRADINGAGENTS_REASONING_EFFORT`, default `medium`). OpenRouter receives it as
+  `reasoning: {"effort": ...}`; OpenAI uses `openai_reasoning_effort` when set,
+  else the neutral value. The gateway normalises a level the model's published
+  list omits (DeepSeek V4 publishes max/high/low/none, and medium still returns
+  200), so the configured value is sent as-is; an invalid value fails at startup.
+  `quick_reasoning_effort` and `deep_reasoning_effort` override it per tier (the
+  writer needs more of the budget for text than the RM/PM), and
+  `fundamentals_review_reasoning_effort` (default `low`) keeps the reviewer's
+  whole-report revision inside its own 16k cap. Effort bounds only a share of
+  the completion budget; it does not guarantee visible text.
+- Where run artifacts live - report folders, model specs, corpus manifest, cache, memory
+  log - is mapped in `docs/WHERE_THINGS_ARE.md`. `python -m tradingagents.research paths
   --ticker <T>` prints the same paths for the current machine.
+- `python scripts/replay_report.py --state <full_states_log> --output <dir>` re-renders a
+  completed run from its saved state and cached model spec, with no LLM or vendor call.
+  It is a diagnostic replay of the original prose, not a new analysis; the state log must
+  name the model spec, and the spec's `.meta.json` must name the corpus root.
 
 ## Fundamental research model
 
 - Opt-in: `TRADINGAGENTS_RESEARCH_DIR` enables the corpus and the model. Unset, vanilla
   behaviour is unchanged (no corpus tools, no model, no extra report sections).
+- A supplied corpus directory is the whole evidence set: only files directly in it are
+  scanned. Subdirectories are ignored unless a caller deliberately constructs
+  `CorpusStore(..., recursive=True)`. A multi-company root still resolves to the ticker's
+  own company folder first; the scan is top-level within that folder.
 - Pipeline: corpus → filing facts (Japanese parser, optional) → the LLM builds the spec →
   `research/kernel.py` validates every identity → `1b_research/research_package.md` →
   the analyst prompt and the report.
 - `TRADINGAGENTS_REBUILD_MODEL=1` builds a new spec from the corpus;
   `TRADINGAGENTS_RESEARCH_MODEL` points at a spec; `TRADINGAGENTS_MODEL_PRICE` overrides
   the valuation price. A failed build writes `<TICKER>.failed.json` beside the spec.
+  An empty builder response is retried with a direct JSON request, and the log
+  records `finish_reason` plus the output/reasoning token split; a
+  length-limited response is retried with a compact-JSON instruction. A thinking
+  model's reasoning tokens count against the same completion budget, so an unset
+  `TRADINGAGENTS_MAX_TOKENS` can be spent entirely on reasoning and return empty
+  content with `finish_reason=length`; omitting it applies the provider's own
+  smaller default, so the ceiling is set explicitly to the model's maximum. A
+  JSON cut off by the output limit is a compact-JSON format retry, not one of
+  the three correction attempts. Three unusable responses leave the model
+  unavailable and write `<TICKER>.failed.json`. Only text content blocks are
+  parsed, never reasoning blocks. The builder uses the deep model only; the
+  reviewer model is not used for the build.
 - Repair gate: before the Adversarial Reviewer runs (inside its node entry, no new graph
   node), the Fundamentals Analyst's report is mined for explicit model defects
   (`research/repair.py`), scalar corrections are applied to a copy of the spec and
@@ -79,6 +110,27 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   analysis is recorded as `USER_OVERRIDE`, not treated as a conflict. Market capitalisation
   is a consistency check (`price × shares`), not a price source. `price_source`,
   `price_as_of` and `price_ref` travel on the spec and the run state.
+- Provenance: the corpus is rescanned before a cached spec is reused, and a source
+  dated after the spec's as-of date is incompatible. If the final number audit finds
+  the spec incompatible, `model_status` becomes `UNVERIFIED` and publication is
+  blocked even though the run used the spec earlier.
+- A production run uses the complete current corpus only. Every visible evidence
+  document must be readable and extractable; otherwise the model is
+  `UNAVAILABLE` (`CORPUS INCOMPLETE`) and no prior spec is used or referenced.
+  Diagnostic/replay runs may keep a stale reference in the appendix; production
+  does not.
+- Every visible top-level corpus document is read. The builder gives each document
+  a bounded prompt excerpt, the Fundamentals Analyst receives a bounded digest of
+  all of them, and `read_all_research_documents` returns the same digest. Extraction
+  is cached per process, and subdirectories are not read.
+- Market snapshots use completed sessions only; the current bar is excluded while the
+  venue is open. A technical close that differs from the controlling price is
+  unverified. A convertible with no resolved treatment blocks EV/EBITDA; structured
+  convertibles are debt or assumed-converted from their conversion price.
+- `Valuation` carries one `multiple_base` (the band midpoint); sensitivities derive
+  from it. The report labels the band midpoint separately from an analyst Base
+  scenario. Renderer gates reject unresolved placeholders, numbered section
+  references and duplicated adjacent figures.
 - Publication gate: `publication_status` is derived (`prepare_final_state`) and is `BLOCKED`
   when a controlling price conflict remains, the decision was written against a different
   model version, the decision presents a repaired-away controlling figure as current, or
@@ -91,6 +143,40 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   Investor-facing sections that cite a superseded controlling figure are replaced by the
   repair note or withheld (appendix keeps the original), and the header prints the
   controlling price's source.
+- Presentation is not a controlling check. A broken cross-reference, placeholder,
+  duplicated figure, raw document id or empty section is auto-repaired first; if one
+  remains it is published as a named qualification with the offending text and line,
+  and the rating is not withheld. Only a failed controlling model, data or decision
+  check may block. A blocked report scrubs the PM's rating from every main-report
+  surface (`**Rating**`, the at-a-glance line and the executive summary).
+- The main-report fundamental summary selects whole sections from the analyst
+  report. A band-claim rewrite preserves the report's headings and line breaks;
+  an oversized section salvaged for the budget keeps headings, table rows and
+  bullets on separate lines. The at-a-glance line names the base fair value and
+  the band-midpoint multiple separately, because the base is not struck at the
+  midpoint multiple.
+- The header carries one `PUBLICATION_STATUS` (`BLOCKED`/`QUALIFIED`/`READY`) and
+  `DECISION_USABILITY` (`NOT_ACTIONABLE`/`QUALIFIED`/`ACTIONABLE`) derived from the
+  same controlling roll-up. `DECISION_SAFETY_CHECK` is labelled a safe-fallback check,
+  never a decision pass. `buy_min_band_floor_pct` is an optional global
+  margin-of-safety gate: unset qualifies a long call whose band floor is at or below
+  the price; `0.0` makes that a failed decision check; a negative value permits a
+  stated shortfall. It is not a company-specific exception.
+- Claim-to-source (`research/source_claims.py`): a capacity row that names a source
+  must have its period and value in the cited passage. A row whose year is absent from
+  the source is `CONTRADICTED` and controlling; a source that names the year but not
+  beside the value is `UNVERIFIED`. A numeric citation in the EV/EBITDA rationale that
+  says "no document states" the multiple is `CONTRADICTED`. Findings travel in
+  `source_claim_findings`; controlling failures fail the model roll-up.
+- Computed facts (`research/computed.py`): EBITDA, EBITDA margin, EV/EBITDA per share
+  and the quarterly tie-out are computed once and rendered in the package and valuation
+  packet. A prose EBITDA margin or EV/share outside tolerance is a finding; a wrong
+  rationale margin is repaired before publication and recorded as `REPAIRED`. The
+  quarterly allocation declares whether it sums to guidance or to the model annual; a
+  difference is not silently presented as the model's own quarterly build.
+- Capacity periods are the source's periods. A one-year label shift is not a harmless
+  relabel: it changes the volume bridge, so it blocks until the model is rebuilt or an
+  independent source states the shifted year.
 - Two valuation statuses (`research/assumptions.py`): `calculation_status` answers whether
   arithmetic, units, share counts and propagation reconcile; `assumption_status` classifies
   the weakest controlling input as `COMPANY_REPORTED`, `COMPANY_GUIDANCE`,
@@ -114,9 +200,23 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
 - The Fundamentals Analyst appends a machine-readable `SEGMENT_EVIDENCE` block; the node
   validates it, retries once for JSON only when absent or malformed, and persists the
   validated object in `AgentState`. The Fundamentals subgraph must return
-  `segment_evidence`, `segment_evidence_source`, `segment_evidence_schema_missing` and
-  `segment_evidence_retry` alongside `fundamentals_report`; reviewer entry revalidates
-  from that state, never from a legacy Markdown table.
+  `segment_evidence`, `segment_evidence_source`, `segment_evidence_schema_missing`,
+  `segment_evidence_retry`, `fundamentals_cache_status` and the review outcome
+  (`fundamentals_review_status`, `fundamentals_review_model`, `fundamentals_review`)
+  alongside `fundamentals_report`; the analyst subgraph's output schema is the only
+  thing that lets a key reach the parent state, so a key missing there is silently
+  dropped. Reviewer entry revalidates from that state, never from a legacy Markdown
+  table. If the retry fails but the
+  report itself explicitly states the limitation, the node records
+  `NO_SEGMENT_DISCLOSURE` or `SEGMENT_DATA_INCOMPLETE` with source
+  `REPORT_LIMITATION` and no segment rows; it never infers a segment value. A report
+  that does not state the limitation still blocks with
+  `SEGMENT_EVIDENCE_SCHEMA_MISSING`. The report targets 4,000 words including tables
+  and hard-caps at 4,500; the data note, Documents cited table and
+  `SEGMENT_EVIDENCE` block are excluded. Before the reviewer runs, missing
+  sections are completed with a targeted section-only call; the final report is
+  rechecked and the run stops with `INCOMPLETE_REPORT` rather than passing a
+  partial report to the debate/RM/PM.
 - Decision publication fields are distinct: `PROVISIONAL_DECISION` is the Portfolio
   Manager's own rating, and `PUBLISHED_DECISION` is the rating a reader may use
   (`NOT_RATED` whenever publication is blocked). The appendix may keep the PM's
@@ -195,6 +295,12 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   sensitivity). Outcomes are PASS / PASS_WITH_QUALIFICATION / FAIL / N/A; the overall verdict
   is the worst applicable check, never a derived average, and a non-controlling failure
   qualifies rather than fails the report.
+- A `DECISION_CHECK` failure is a decision qualification, not a model failure: only a
+  failing SOURCE_CHECK or MODEL_CHECK may set `MODEL_STATUS=FAILED`. The model roll-up
+  reads the individual checks, so a decision-audit documentation gap publishes
+  `OK_WITH_QUALIFICATION` with `production_decision_allowed=False`. Confirmation and
+  invalidation conditions are mandatory only when the call has no verified valuation;
+  for a verified call the PM's structured triggers supply them.
 - Decision relevance is classified against the call, not a universal percentage:
   `DECISIVE` when plausible variation crosses the decision boundary (price, or the band
   for a neutral call), `MATERIAL_SECONDARY` when it consumes at least half the margin of
@@ -223,6 +329,19 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   untraceable range is cleared and the decision is provisional, never silently published.
   Repair conclusions replace superseded ones in the decision; superseded figures and
   conclusions are appendix-only.
+- PM completion: when the structured decision leaves optional fields empty, one
+  retry asks for **only those fields** under a small `DecisionCompletion` schema
+  (a full-decision re-emission competes with the narrative for the output
+  budget). The merge applies fields one at a time, so a malformed trigger never
+  discards an action that validated, and a rejected field is logged. A base fair
+  value inside the band also takes the band's source id, so the report never
+  prints a base it calls "not provided".
+- The PM's typed actions and `action_status` are declared `AgentState` channels.
+  LangGraph drops a node update whose key is absent from the schema, so an
+  undeclared `action_status` would read as controlling and the typed actions would
+  never reach the structured summary, the state log or the decision-process check.
+  A new agent output needs its channel declared (and, inside an analyst subgraph,
+  added to the spec's `extra_output`) or it disappears silently.
 - UNVERIFIED means unavailable for decision use, not available with a warning. The
   downstream packet drops the model package, cases, metrics and ranked sensitivities
   (`research/packets.py`), withholds the Fundamentals report (it was written against the
@@ -238,7 +357,8 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   zero suppressed figures, three independent evidence clusters (one `underlying_driver_id`
   per fact), a cash-flow/balance-sheet/event or severe-operating leg (sector thresholds in
   `default_config.severity_thresholds`), two independent primary disclosures, and stated
-  horizon/confirmation/invalidation. Failing Sell normalises to Reduce or Hold and the
+  horizon/confirmation/invalidation (the PM's structured triggers fill the last two when
+  the free-form audit dict omits them). Failing Sell normalises to Reduce or Hold and the
   decision is PROVISIONAL. `decision_basis` technical cannot publish a fundamental rating.
 - A Trader that misses the schema twice is `trader_status = advisory`: its levels, size
   and target are scrubbed and the decision integrity says so.
@@ -261,13 +381,26 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   withheld rather than silently diluted. A stated net must equal issued − treasury, and a
   cancellation requires a treasury balance. Absent the ledger, the named `ShareBase`
   entries remain the source of truth. Every field is additive and `None` means
-  "not established".
+  "not established". Current/net shares are taken from Bloomberg's
+  `Shares Outstanding (m)` overview when the analysis date permits a present-day
+  reference snapshot; for a historical run the vendor withholds it and the corpus
+  count stays. The forecast EPS weighted average and the full-conversion sensitivity
+  remain filing/corpus-derived — Bloomberg's current count never replaces a weighted
+  average. When the spec carries a capital-structure ledger, the vendor count moves
+  `issued_shares` with `current_net_shares` (issued = current net + treasury) so the
+  kernel's `issued - treasury = current net` tie-out still holds; a treasury balance
+  is never fabricated from an unknown.
 - Two valuation methods are status-independent: P/E needs forecast EPS, EV/EBITDA needs
   EBITDA (operating profit + D&A), net debt and `ev_ebitda_multiple`. EV is
   `multiple x EBITDA`; equity is `EV - net debt` once. An unverified EPS basis removes
   EPS, P/E, the P/E case table and the PM's controlling band from the decision inputs,
   while EV/EBITDA stays usable. The per-share EV target uses `equity_value_share_basis`
   and is the only EV output a missing share basis suppresses.
+- A declared `valuation.fair_value_basis` must name a share base with positive EPS.
+  If it does not, the valuation falls back to the model's `eps_basis` or another
+  base with positive EPS and records the substitution in `warnings`. If no positive
+  EPS exists, the P/E band is `None` and the method UNAVAILABLE, never a verified
+  `0-0`. The builder also normalises a declared basis that is not a share base.
 - Net debt is derived, never asserted: the spec carries `NetDebt` with gross debt, cash
   and equivalents, lease liabilities plus treatment, minority interest plus treatment,
   and source refs. `components_verified()` requires gross debt and cash; a legacy single
@@ -298,6 +431,86 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   and the audit drops a technical claim the analyst did not verify. A mixed basis whose
   only defect is the technical leg falls back to `fundamental` plus an advisory technical
   overlay instead of failing.
+- Relative momentum (`dataflows/relative_momentum.py`): the target against its
+  local Bloomberg index, point-in-time and split-adjusted, over 5 sessions and
+  1, 3 and 6 calendar months. Beta is computed from 252 common daily returns with
+  R2 and observation count; raw excess and beta-adjusted excess are reported
+  separately. Bloomberg `CHG_PCT_5D` and `BETA_RAW_OVERRIDABLE` are cross-checks,
+  never controlling; 1M/3M/6M history is computed from bars because those
+  fields are snapshot-only. The benchmark map is keyed by exchange suffix
+  (`TWSE Index`, `TPX Index`, `HSI Index`, `SPX Index`, …), with a run-level
+  override. The block is generated only when the price chain starts with
+  Bloomberg and the blpapi backend is configured; an unknown suffix or missing
+  benchmark produces no block. `tech_excess_return_*` and
+  `tech_beta_adjusted_excess_*` are appended deterministically and remain
+  advisory timing/context, never valuation.
+- Fundamentals report cache (`research/fundamentals_cache.py`): a per-ticker,
+  per-analysis-date cache under `<data_cache_dir>/fundamentals/`. Its key is a
+  SHA-256 fingerprint of every evidence file in the resolved corpus folder plus
+  the manifest overrides, the analysis date, the research package, portfolio
+  context, decision horizon and prompt version. On a hit the report and its
+  structured `SEGMENT_EVIDENCE` are returned, so the reviewer, debate and PM
+  still receive the full report. A changed corpus, date or model misses.
+  `TRADINGAGENTS_FUNDAMENTALS_CACHE=false` forces a fresh call. The per-stock
+  `TradingAgents --clean <TICKER>` moves that ticker's reports/logs, Fundamentals
+  cache, internal forecast-model cache and checkpoints to
+  `results_dir/_trash/<stamp>`; `--keep-cache` preserves the Fundamentals cache,
+  `--keep-model` preserves the internal forecast model, and `--purge`
+  permanently deletes the new trash. No other ticker, the corpus or memory log
+  is touched.
+- Optional Fundamentals reviewer (`agents/analysts/fundamentals_review.py`): a
+  second LLM with its own provider/model and temperature, no default output cap
+  (`fundamentals_review_max_tokens` is unset unless configured; the writer/RM/PM
+  cap does not apply to it) and its own reasoning effort
+  (`fundamentals_review_reasoning_effort`, default `medium`). Its pre-read reads
+  every visible corpus document through the bounded digest and targeted full
+  reads, and records an evidence dossier
+  (facts, guidance, segments, conflicts) rather than building a competing
+  forecast. The review prompt carries the dossier; the draft is in the human
+  message. The reviewer returns a short findings table; the analyst gets one
+  revision pass and may accept, partially accept or reject each finding with
+  evidence. The reviewer is not a source and has no publication gate.
+  The direct reviewer/reviser tool loop injects the run ticker and analysis date,
+  because LangGraph's state injection only covers its own tool node. The reviewer
+  runs only on the analyst's final answer; a tool-call turn is returned to the
+  graph for tool execution and is never reviewed as an empty draft. An empty
+  final message is retried without tools; a still-empty report is then written
+  as two halves (sections 1-4 and 5-8) so each call gets its own completion
+  budget, and only if that is also empty does the node raise `EMPTY_REPORT`
+  before the reviewer runs, because an unreviewed blank draft is
+  an analyst failure, not a reviewer finding. A pre-read that returns
+  `REVIEW_VERDICT: INVALID` is discarded and retried; if every pre-read fails,
+  the review uses the no-dossier fallback. The dossier is clipped to its
+  1,500-word budget before the review prompt. An answer without
+  `REVIEW_VERDICT: PASS|REVISE` is not a review; `BLOCK` is accepted as an alias
+  for `REVISE` because the reviewer is advisory, and a revision request also
+  needs a finding (a findings-table row or a
+  `[BLOCKING|BLOCKER|MAJOR|MATERIAL|MINOR] | ...` line). The reviewer gets one
+  forced-verdict call, and an unlabelled answer is retried, never sent to the
+  writer as findings. The tool-limit wrap-up asks each role for its own output,
+  never a review verdict from the pre-read.
+  The revision returns the complete eight-section report, adds no new material,
+  is told to hit a 4,300-word budget under the 4,500 hard cap (a fix that adds
+  words must cut at least as many), never lengthens the draft, and places
+  `REVIEW_RESPONSE` only after Section 8. The parser removes the response block
+  wherever it appears and keeps report text on both sides, so a block placed
+  early cannot drop later sections. A complete revision that still exceeds the
+  cap is trimmed section by section: the first pass keeps tables, calculations
+  and `SEGMENT_EVIDENCE`; a second pass may shorten table rows only in sections
+  without calculations (the forecast/bridge and cash-flow tables are never cut).
+  The trimmed revision is used rather than falling back to an incomplete draft.
+  Review and revision failures are advisory: the analyst's latest draft is
+  published with `Fundamentals review: REVIEW_FAILED` or `REVISION_FAILED` and
+  the research team, trading team, risk team and PM proceed. Only an empty or
+  truncated analyst report stops the run. The review file is not written to the
+  report tree or appendix; the one-line header status remains. The review
+  status/model travel in `fundamentals_review_status` and
+  `fundamentals_review_model`; the findings are internal diagnostics and never
+  part of the main report. The feature is opt-in
+  (`TRADINGAGENTS_FUNDAMENTALS_REVIEW`, `--fundamentals-review`,
+  `fundamentals_review_enabled`), defaults to the deep tier, and its model and
+  pre-read/review/revision prompt versions are part of the Fundamentals cache
+  key.
 - `decision_status` is derived, never forced: FINAL requires a production run purpose,
   a verified valuation, a passed decision audit, a structured PM, no blocking issue and
   a weighted-average EPS basis. A diagnostic run, a conservative full-conversion basis
@@ -338,12 +551,15 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   hierarchy: a stated rate (verified), else the base year's implied rate (INDICATIVE),
   else the case stops at operating profit. A scenario multiple records its source id
   (`pe_model_band_v1` or `analyst_case_multiple_v1`) and whether it was shocked.
-- Publication: `complete_report.md` is a concise investor report (executive summary,
+- Publication: `complete_report.md` is the investor report (executive summary,
   fundamental summary, forecast and verified valuation, debate summary, technical
-  summary, PM decision, catalysts/risks), capped at 5,000 words with a visible notice
-  when a section is truncated. The full analyst reports, full debate transcript, model
-  diagnostics, audit findings, retry logs, source conflicts and rejected scenarios are
-  in `appendix.md`. Do not concatenate raw reports into the main report.
+  summary, PM decision, catalysts/risks). Every selected component is published in
+  full: the main report has a 50,000-word safety ceiling, not a truncation target, and
+  a visible notice appears only if a caller deliberately lowers a section budget. The
+  full analyst reports, full debate transcript, model diagnostics, audit findings,
+  retry logs, source conflicts and rejected scenarios are in `appendix.md`. Do not
+  concatenate raw reports into the main report; the main report composes whole
+  selected components.
 - Reported actuals come from the vendor's annual statement (`research/vendor_facts.py`),
   not from the model: a fiscal year is used only when it ended at least 90 days before
   the run date, and a >25% disagreement is treated as a scale/currency error and refused.
@@ -376,9 +592,13 @@ packaged by `pyproject.toml`, with `tradingagents` and `cli.main:app` as the ent
   yet. Vendor statement figures are fallback evidence — a figure stated in a research
   document wins (`vendor_facts`, and the fundamentals prompt says so).
   The source policy — Bloomberg for numbers, the web for news, Yahoo as fallback — is
-  `docs/DATA_SOURCES.md`.
+  `docs/DATA_SOURCES.md`. The router records the vendor that actually answered each
+  method; the header prints `Configured vendors` separately from `Data used`, so a
+  configured first vendor that fell through cannot read as the source. The record is
+  per run (`dataflows/config.vendor_usage()`), not inferred from configuration.
 - Workflow detail: `ANALYST_WORKFLOWS.md` §3, §6, §9. File locations:
   `docs/WHERE_THINGS_ARE.md`.
+
 
 ## Point-in-time contract
 

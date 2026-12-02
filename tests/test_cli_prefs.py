@@ -1,4 +1,4 @@
-"""The CLI remembers what you chose last time and offers it back.
+﻿"""The CLI remembers what you chose last time and offers it back.
 
 Prefill only: every prompt still appears, so a run never starts on a choice the
 user did not see. Environment variables keep skipping their step outright and
@@ -162,3 +162,88 @@ def test_a_remembered_endpoint_is_offered_back(monkeypatch):
     cli_selections.get_user_selections()
 
     assert offered["default"] == "http://localhost:1234/v1"
+
+@pytest.mark.unit
+def test_review_settings_survive_when_the_provider_is_known():
+    kept = sanitize(
+        {
+            **SAVED,
+            "fundamentals_review_enabled": True,
+            "fundamentals_review_provider": "openai",
+            "fundamentals_review_llm": "gpt-5.6",
+            "fundamentals_review_backend_url": "https://example.invalid/v1",
+        },
+        "stock",
+    )
+    assert kept["fundamentals_review_enabled"] is True
+    assert kept["fundamentals_review_provider"] == "openai"
+    assert kept["fundamentals_review_llm"] == "gpt-5.6"
+    assert kept["fundamentals_review_backend_url"] == "https://example.invalid/v1"
+
+@pytest.mark.unit
+def test_reviewer_provider_and_model_are_asked_even_with_remembered_values(monkeypatch):
+    from types import SimpleNamespace
+
+    from tradingagents.default_config import DEFAULT_CONFIG
+
+    calls = {}
+    monkeypatch.setattr(
+        cli_selections,
+        "DEFAULT_CONFIG",
+        {
+            **DEFAULT_CONFIG,
+            "llm_provider": "openai",
+            "quick_think_llm": "quick-model",
+            "deep_think_llm": "deep-model",
+            "output_language": "English",
+            "decision_horizon": "3-6 months",
+            "fundamentals_review_enabled": False,
+        },
+    )
+    monkeypatch.setattr(cli_selections.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(cli_selections, "_check_tier_providers", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_selections, "ensure_signed_in", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_selections, "ensure_api_key", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_selections, "check_endpoint", lambda *args, **kwargs: None)
+    monkeypatch.setenv("TRADINGAGENTS_OUTPUT_LANGUAGE", "English")
+    monkeypatch.setenv("TRADINGAGENTS_MAX_DEBATE_ROUNDS", "1")
+    monkeypatch.setenv("TRADINGAGENTS_MAX_RISK_ROUNDS", "1")
+    monkeypatch.setenv("TRADINGAGENTS_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("TRADINGAGENTS_QUICK_THINK_LLM", "quick-model")
+    monkeypatch.setenv("TRADINGAGENTS_DEEP_THINK_LLM", "deep-model")
+    monkeypatch.setenv("TRADINGAGENTS_DECISION_HORIZON", "3-6 months")
+
+    def fake_provider(default):
+        calls["provider_default"] = default
+        return "openrouter", "https://openrouter.ai/api/v1"
+
+    def fake_review_model(provider, default):
+        calls["model"] = (provider, default)
+        return "openai/gpt-5.6"
+
+    monkeypatch.setattr(cli_selections, "select_llm_provider", fake_provider)
+    monkeypatch.setattr(
+        cli_selections, "select_fundamentals_review_agent", fake_review_model
+    )
+    prefs = {
+        "fundamentals_review_enabled": True,
+        "fundamentals_review_provider": "openrouter",
+        "fundamentals_review_llm": "tencent/hy4",
+    }
+    flags = {
+        "ticker": "TEST",
+        "date": "2026-11-30",
+        "analysts": "market,fundamentals",
+        "save": True,
+        "show": False,
+        "html": False,
+        "run_purpose": None,
+        "fundamentals_review": True,
+    }
+
+    result = cli_selections._prompt_selections(prefs, flags)
+
+    assert calls["provider_default"] == "openrouter"
+    assert calls["model"] == ("openrouter", "tencent/hy4")
+    assert result["fundamentals_review_provider"] == "openrouter"
+    assert result["fundamentals_review_llm"] == "openai/gpt-5.6"

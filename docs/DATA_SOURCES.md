@@ -14,6 +14,8 @@ Bloomberg cannot answer (terminal closed, symbol not mapped).
 | Prices — `core_stock_apis` | **Bloomberg** (`blpapi`) | `yfinance` | **Built** |
 | Indicators — `technical_indicators` | **Bloomberg** (computed locally from its bars) | `yfinance` | **Built** |
 | Company overview — `fundamental_data` | **Bloomberg** | `sec_edgar`, `yfinance` | **Built** (overview only) |
+| Current/net share count | **Bloomberg** `EQY_SH_OUT` (present-day run) | research corpus | **Built**; a historical run keeps the corpus count |
+| Relative momentum | **Bloomberg** split-adjusted `PX_LAST` for the stock and its local index; beta computed from 252 common daily returns | — | **Built**; 5D/1M/3M/6M, point-in-time; only when `blpapi` is first in the price chain |
 | Financial statements | research corpus first, then **Bloomberg** (income: quarterly + trailing-4 annual) | `sec_edgar` (US lines), `yfinance` | **Income built**; balance/cashflow pending a mnemonic sweep |
 | **News — `news_data`** | **`webnews` (web/RSS scraping)** | `alpha_vantage` | **Planned — see below** |
 | Social sentiment | `stocktwits`, `reddit` (built-in pre-fetch) | — | Built, unchanged |

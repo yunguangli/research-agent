@@ -69,22 +69,24 @@ def _graph():
 # --- Blocked publication -------------------------------------------------------
 
 
-def test_a_blocked_report_clears_every_decision_output_before_safety():
+def test_a_blocked_report_keeps_the_analysis_but_withholds_the_validated_decision():
     out = _graph().prepare_final_state(_blocked_state(), "TEST")
 
     assert out["publication_status"] == "BLOCKED"
-    assert out["final_rating"] == "Not Rated"
-    assert out["decision_status"] == "NOT_RATED"
+    assert out["report_status"] == "COMPLETE"
+    assert out["decision_use"] == "DIAGNOSTIC_ONLY"
+    assert out["final_rating"] == "HOLD"
+    assert out["decision_status"] == "DIAGNOSTIC_ONLY"
     assert out["provisional_decision"] == "HOLD"
     assert out["published_decision"] == "NOT_RATED"
-    assert out["controlling_fair_value_low"] is None
-    assert out["controlling_fair_value_base"] is None
-    assert out["controlling_fair_value_high"] is None
-    assert out["controlling_fair_value_method"] is None
-    assert out["publication_fair_value_status"] == "NOT_PUBLISHED"
+    assert out["controlling_fair_value_low"] == 10.0
+    assert out["controlling_fair_value_base"] == 15.0
+    assert out["controlling_fair_value_high"] == 20.0
+    assert out["publication_fair_value_status"] == "DIAGNOSTIC_ONLY"
     assert str(out["decision_integrity"]).startswith("DEGRADED")
     assert out["production_decision_allowed"] is False
-    # The safety check passes because the fail-closed clearing worked.
+    # The diagnostic report may show the provisional call; the validated
+    # surfaces are what the safety check protects.
     assert out["decision_safety_check"] == "PASS"
     assert out["decision_process_check"] == "DEGRADED"
 
@@ -102,14 +104,15 @@ def test_a_checkpoint_already_marked_blocked_stays_blocked_and_safe():
         "publication was blocked at an earlier checkpoint"
     ]
     assert out["decision_safety_check"] == "PASS"
-    assert out["decision_status"] == "NOT_RATED"
-    assert out["controlling_fair_value_high"] is None
-    assert "PUBLICATION_STATUS: BLOCKED" in header
-    assert "FAIR_VALUE: NOT_PUBLISHED" in header
+    assert out["decision_status"] == "DIAGNOSTIC_ONLY"
+    assert out["controlling_fair_value_high"] == 20.0
+    assert "VALIDATION_STATUS: FAILED" in header
+    assert "REPORT_STATUS: COMPLETE" in header
+    assert "FAIR_VALUE: DIAGNOSTIC_ONLY" in header
     assert "DECISION_SAFETY_CHECK: PASS" in header
-    assert "DECISION_PROCESS_CHECK: DEGRADED" in header
-    assert "PRODUCTION_DECISION_ALLOWED: FALSE" in header
-    assert "Rating: Not Rated (publication blocked)" in header
+    assert "PRODUCTION_READY: FALSE" in header
+    assert "DIAGNOSTIC ONLY" in header
+    assert "PUBLISHED_DECISION: NOT_RATED" in header
 
 
 # --- SEGMENT_EVIDENCE retry ----------------------------------------------------
@@ -165,6 +168,45 @@ def test_a_still_invalid_retry_marks_the_block_schema_missing():
     )
     # The narrative is still the analyst's own text, not the retry answer.
     assert evidence.clean_text == "Narrative only."
+
+
+def test_an_explicit_incomplete_segment_limitation_is_recorded_not_fabricated():
+    report = (
+        "The company discloses no segment revenue in currency, no sheet-volume "
+        "or ASP data. Segment revenue is disclosed only as percentage ranges and "
+        "segment operating profit is not disclosed at all."
+    )
+    llm = _Answer("Sorry, I cannot produce that block.")
+
+    evidence, retry = ensure_segment_evidence(llm, report, enabled=True)
+
+    assert retry["valid_after_retry"] is True
+    assert retry["fallback"] == segment_evidence.SEGMENT_DATA_INCOMPLETE
+    assert evidence.source == segment_evidence.REPORT_LIMITATION
+    assert evidence.disclosure_status == segment_evidence.SEGMENT_DATA_INCOMPLETE
+    assert evidence.facts == []
+    assert evidence.schema_missing is False
+    assert evidence.clean_text == report
+
+    from tradingagents.research.report import load_spec
+
+    result = segment_evidence.audit(load_spec(FIXTURE), evidence)
+    assert result.status == segment_evidence.REQUIRED_BUT_INSUFFICIENT_DATA
+    assert result.schema_missing is False
+    assert "classified as top-down" in segment_evidence.limitation(result)
+
+
+def test_an_explicit_no_segment_disclosure_is_recorded_not_fabricated():
+    report = "The company does not disclose segment revenue or operating profit."
+    llm = _Answer("Sorry, I cannot produce that block.")
+
+    evidence, retry = ensure_segment_evidence(llm, report, enabled=True)
+
+    assert retry["valid_after_retry"] is True
+    assert retry["fallback"] == segment_evidence.NO_SEGMENT_DISCLOSURE
+    assert evidence.source == segment_evidence.REPORT_LIMITATION
+    assert evidence.facts == []
+    assert evidence.schema_missing is False
 
 
 def test_empty_no_disclosure_is_not_retried_and_is_not_required():
@@ -274,8 +316,9 @@ def test_no_fundamentals_analyst_blocks_publication_fail_closed(monkeypatch):
 
     final = graph.prepare_final_state(merged, "4062.T")
     assert final["publication_status"] == "BLOCKED"
-    assert final["final_rating"] == "Not Rated"
-    assert final["decision_status"] == "NOT_RATED"
+    assert final["final_rating"] == "HOLD"
+    assert final["decision_status"] == "DIAGNOSTIC_ONLY"
+    assert final["published_decision"] == "NOT_RATED"
     assert final["decision_safety_check"] == "PASS"
     assert final["production_decision_allowed"] is False
 
@@ -422,7 +465,7 @@ def test_incomplete_segments_build_is_qualified_not_blocked():
     assert updates["bottom_up_claim_allowed"] is False
     assert updates["operating_model_confidence"] == "DEGRADED"
     assert updates["segment_reconciliation_controlling"] is False
-    assert publication == "OK"
+    assert publication == "OK_WITH_QUALIFICATION"
     assert "SEGMENT_RECONCILIATION_INCOMPLETE_CONTROLLING" not in reasons
 
     spec.segment_reconciliation_controlling = True
@@ -520,7 +563,7 @@ def test_the_header_separates_model_node_and_driver_mapping_scopes():
     header = _header("TEST", state, None)
 
     assert "- MODEL_NODE_SENSITIVITY_STATUS: VERIFIED" in header
-    assert "- ECONOMIC_DRIVER_MAPPING_STATUS: PARTIAL" in header
+    assert "- MODEL_NODE_MAPPING: PARTIAL" in header
     assert "- FAILED_DRIVER_MAPPINGS: 9" in header
     assert "- Sensitivity model:" not in header
 
@@ -565,7 +608,7 @@ def test_a_non_controlling_ev_cross_check_qualifies_instead_of_blocking():
     assert out["final_rating"] == "Hold"
     assert out["controlling_fair_value_base"] == 6_837.0
     assert out["decision_safety_check"] == "PASS"
-    assert "PUBLICATION_STATUS: OK_WITH_QUALIFICATION" in header
+    assert "VALIDATION_STATUS: PASS_WITH_QUALIFICATION" in header
     assert "PUBLICATION_QUALIFICATIONS: EV_COMPARISON_VERIFIED_WITH_SHARE_MISMATCH" in header
     assert "PER_SHARE_COMPARISON_STATUS: UNVERIFIED" in header
     assert "EV_DECISION_USE: CROSS_CHECK_ONLY" in header
@@ -582,8 +625,9 @@ def test_the_same_ev_defect_blocks_when_ev_is_controlling():
     ]
     assert out["provisional_decision"] == "HOLD"
     assert out["published_decision"] == "NOT_RATED"
-    assert out["final_rating"] == "Not Rated"
-    assert out["controlling_fair_value_base"] is None
+    assert out["final_rating"] == "HOLD"
+    assert out["controlling_fair_value_base"] == 6_837.0
+    assert out["publication_fair_value_status"] == "DIAGNOSTIC_ONLY"
 
 
 def test_a_controlling_method_configuration_conflict_blocks():
@@ -628,8 +672,9 @@ def test_provisional_decision_survives_a_second_prepare():
     assert first["provisional_decision"] == "HOLD"
     assert second["provisional_decision"] == "HOLD"
     assert second["published_decision"] == "NOT_RATED"
-    assert second["final_rating"] == "Not Rated"
-    assert "Rating: Not Rated (publication blocked)" in header
+    assert second["final_rating"] == "HOLD"
+    assert "DIAGNOSTIC ONLY" in header
+    assert "PUBLISHED_DECISION: NOT_RATED" in header
 
 
 def test_published_decision_drives_the_investor_facing_rating():

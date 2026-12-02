@@ -52,7 +52,6 @@ docs = [
 bloomberg = [
     "blpapi>=3.26",
 ]
-
 [project.scripts]
 tradingagents = "cli.main:app"
 
@@ -64,6 +63,7 @@ include = ["tradingagents*", "cli*"]
 
 [tool.setuptools.package-data]
 cli = ["static/*"]
+tradingagents = ["config/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

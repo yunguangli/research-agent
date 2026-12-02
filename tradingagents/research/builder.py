@@ -7,16 +7,20 @@ itself: parse the filing into disclosed facts it must use, validate the resultin
 model (every bridge sums, every margin recomputes, every EPS divides), and hand
 back the exact failure so the model can correct it once.
 
-A model that fails validation twice is rejected rather than rendered.
+A model that fails validation three times is rejected rather than rendered.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 
+from ..llm_clients.usage import completion_usage
 from . import kernel
 from .schemas import ModelError, ModelSpec, Period
+
+logger = logging.getLogger(__name__)
 
 MAX_EXCERPT_CHARS = 6000
 MAX_TOTAL_CHARS = 45000
@@ -38,7 +42,7 @@ SHAPE = """{
                      "h2_split": {"revenue": [0.5, 0.5], "operating_profit": [0.5, 0.5], "net_profit": [0.5, 0.5]}},
   "bridges": [
     {"metric": "revenue", "base_period": "FY3/27", "target_period": "FY3/28", "base_value": 0,
-     "declared_total": 0,
+     "base_kind": "MODEL_FORECAST", "declared_total": 0,
      "lines": [{"label": "...", "value": 0, "provenance": "derived", "formula": "...", "driver": "advanced substrate pricing", "alternative": 0,
                 "cite": [{"document_id": "doc-...", "location": "page 4", "quote": "..."}]}]}
   ],
@@ -161,6 +165,15 @@ RULES = """Rules:
   reconciles the overlap. Otherwise the report flags POTENTIAL_DOUBLE_COUNT. Set
   "shocked_input" to the input the sensitivity actually moves; a shock applied
   directly to operating profit is not a utilisation driver.
+- When capacity is a driver, fill "capacity_schedule" with one row per observation:
+  "period", "value", "unit", "basis" (AVERAGE, YEAR_END or
+  LATEST_QUARTER_RUN_RATE) and "source_refs". An annual average is its own row;
+  never present a year-end count as an average. If the schedule supports an
+  average only through a ramp the documents do not give, omit it and say so.
+  A row's period is the cited source's own period: if a table says `Total (2026)`,
+  the row is the period ending in 2026, not 2025. Never shift a year to make a
+  conflict disappear; record the conflict in warnings and omit the affected row
+  if it cannot be reconciled.
 - Name the three share bases explicitly: `market_cap_basis` (current net shares),
   `forecast_eps_basis` (forecast diluted weighted average), `dilution_sensitivity_basis`
   (full conversion). `eps_basis` is the one forecast EPS and P/E use. A single
@@ -191,7 +204,11 @@ RULES = """Rules:
   set `ev_ebitda_multiple` with `ev_ebitda_multiple_rationale` (peer multiples, the
   company's own history, the rate environment) and `ev_ebitda_multiple_refs`. It is
   an analyst assumption, never a company-reported figure, and the report labels it
-  that way. Leave the multiple null when the documents give no basis for one.
+  that way. Leave the multiple null when the documents give no basis for one. If no
+  document states a multiple, say so and leave `ev_ebitda_multiple_refs` empty; do
+  not attach broker refs to a range the cited text does not contain. Compute an
+  EBITDA margin in the rationale from your own EBITDA and revenue, not from a
+  different margin (gross, operating or incremental).
   If gross debt, cash, EBITDA (operating profit + depreciation) or the multiple is
   missing, EV/EBITDA becomes UNAVAILABLE on its own — do not guess an input, and do
   not let its absence remove the P/E.
@@ -217,7 +234,10 @@ RULES = """Rules:
   forecast the segment.
 - A bridge moves from one period to a DIFFERENT one. "base_period" is the earlier
   period and "base_value" is that period's reported figure; the lines are the
-  changes that reach the target period. Never bridge a period to itself and never
+  changes that reach the target period. Set "base_kind" to SOURCE_ACTUAL,
+  MANAGEMENT_GUIDANCE, MODEL_FORECAST, LATEST_QUARTER_RUN_RATE or LTM; it must
+  match the block the base_period belongs to. Do not silently mix a full-year
+  average with a latest-quarter run-rate. Never bridge a period to itself and never
   put the target's own value in base_value: that doubles the base.
 - Resolve relative time: when a document says "this year", "next year", "from
   next quarter" or "starting 2H", map it against the DOCUMENT'S OWN date to an
@@ -249,6 +269,9 @@ RULES = """Rules:
   cash flow; minus capex gives free cash flow.
 - Do not leave a required key out. Use null only where a value is genuinely
   unknown, and say why in warnings.
+- Keep the JSON compact: every rationale, note and warning under 20 words; one
+  citation per line; do not repeat a citation; include only the periods and
+  lines the model needs. A very long array is a failure, not thoroughness.
 - Return JSON only. No prose, no code fence."""
 
 
@@ -282,7 +305,13 @@ def _extract_json(text: str) -> dict:
 def _content(response) -> str:
     content = getattr(response, "content", response)
     if isinstance(content, list):
-        return "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("type") == "text":
+                parts.append(str(part.get("text") or ""))
+        return "".join(parts)
     return str(content)
 
 
@@ -318,7 +347,8 @@ def _figure_snippets(store, records, as_of: str | None, limit: int = 8) -> str:
 def build_prompt(*, ticker: str, company: str, as_of: str, facts_text: str,
                  index_text: str, excerpts: str, price: float | None,
                  unit: str, currency: str = "", consensus=None, figures: str = "",
-                 balance_sheet_text: str = "") -> str:
+                 balance_sheet_text: str = "",
+                 capacity_map: dict[int, float] | None = None) -> str:
     # The corpus build cannot know the issuer's currency, so it must not claim
     # one (a Taiwan listing priced "668 JPY" made the model flag a mismatch
     # that should never have existed); a caller that knows passes it.
@@ -331,6 +361,20 @@ def build_prompt(*, ticker: str, company: str, as_of: str, facts_text: str,
             f"The share price for valuation is {price:,.0f} in the issuer's own currency — set "
             '"currency" and "unit" to that currency (e.g. JPY/JPY_bn, TWD/TWD_bn, USD/USD_m) and '
             "use exactly this price."
+        )
+    capacity_block = ""
+    if capacity_map:
+        rows = "\n".join(
+            f"- {year}: {rate:g}%"
+            for year, rate in sorted(capacity_map.items())
+        )
+        capacity_block = (
+            "\nCAPACITY GROWTH BY YEAR (deterministic extraction from the cited source; "
+            "use the target period's rate):\n"
+            + rows
+            + "\nIf a bridge line uses capacity growth, its rate must be the rate for "
+            "the line's target period. A neighbouring year's rate is a period-mapping "
+            "error and the build will be rejected.\n"
         )
     consensus_block = ""
     if consensus is not None and consensus.periods:
@@ -352,7 +396,7 @@ DISCLOSED FACTS (from the filings; use exactly):
 {facts_text or "No machine-parsed filing was available. Take disclosed numbers from the documents "
                 "below, cite the document and page for each, and say in warnings if a period's "
                 "actuals could not be found."}
-{consensus_block}
+{consensus_block}{capacity_block}
 DOCUMENTS (cite only these; they may be in English, Japanese, Simplified or Traditional
 Chinese, or Korean - read each in its own language and quote figures as printed):
 {index_text}
@@ -375,7 +419,15 @@ Return one JSON object with this shape (values are placeholders):
 
 
 def _excerpt_text(store, records, skip: set[str]) -> tuple[str, str]:
-    """Index block and bounded excerpts, so the prompt cannot grow without limit."""
+    """Index block and bounded excerpts, so the prompt cannot grow without limit.
+
+    Every document gets a share of the budget; a long filing cannot consume the
+    whole prompt and hide the rest of the corpus.
+    """
+    records = list(records)
+    per_document = max(
+        1, min(MAX_EXCERPT_CHARS, MAX_TOTAL_CHARS // max(1, len(records)))
+    )
     index_lines = []
     excerpts = []
     used = 0
@@ -383,14 +435,20 @@ def _excerpt_text(store, records, skip: set[str]) -> tuple[str, str]:
         index_lines.append(
             f"- {record.document_id} | {record.doc_type} | {record.published_at} | {record.title}"
         )
-        if record.document_id in skip or used >= MAX_TOTAL_CHARS:
+        if record.document_id in skip:
+            continue
+        remaining = MAX_TOTAL_CHARS - used
+        if remaining <= 0:
+            excerpts.append(
+                f"[{record.document_id}] not included: the total character budget was reached"
+            )
             continue
         try:
             text = store.text_of(record.document_id).text
         except Exception:  # noqa: BLE001 - one unreadable document must not stop the build
             excerpts.append(f"[{record.document_id}] unreadable; do not rely on it")
             continue
-        budget = min(MAX_EXCERPT_CHARS, MAX_TOTAL_CHARS - used)
+        budget = min(per_document, remaining)
         chunk = text[:budget]
         used += len(chunk)
         excerpts.append(f"--- {record.document_id} ---\n{chunk}")
@@ -565,7 +623,26 @@ def _normalise_spec(spec: ModelSpec) -> None:
     _repair_quarterly_plan(spec)
     _repair_bridge_totals(spec)
     _sort_periods(spec)
+    _normalise_valuation_basis(spec)
     _require_scenarios(spec)
+
+
+def _normalise_valuation_basis(spec: ModelSpec) -> None:
+    """A fair-value basis must name a share base the model actually has."""
+    known = [base.name for base in spec.share_bases]
+    if not known:
+        return
+    declared = (spec.valuation.fair_value_basis or "").strip()
+    if not declared or declared in known:
+        return
+    fallback = spec.eps_basis if spec.eps_basis in known else known[0]
+    spec.valuation.fair_value_basis = fallback
+    note = (
+        f"Fair-value basis {declared!r} is not a share base; using "
+        f"{fallback!r}."
+    )
+    if note not in spec.warnings:
+        spec.warnings.append(note)
 
 
 def _reject_unknown_citations(spec: ModelSpec, known: set[str]) -> None:
@@ -596,6 +673,32 @@ def _reject_unknown_citations(spec: ModelSpec, known: set[str]) -> None:
         )
 
 
+LENGTH_RETRY = (
+    "Your previous answer was cut off at the output limit. Return a shorter, "
+    "complete JSON object now: keep every rationale, note and warning under 20 "
+    "words; one citation per line; only the required keys; no optional fields; "
+    "no repeated periods. The whole JSON must fit the output budget."
+)
+
+
+def _finish_reason(response) -> str:
+    metadata = getattr(response, "response_metadata", {}) or {}
+    return str(metadata.get("finish_reason") or metadata.get("stop_reason") or "")
+
+
+def _log_empty_build(response) -> None:
+    """Record why the builder returned no text, without logging the prompt."""
+    usage = completion_usage(response)
+    logger.warning(
+        "Research model builder returned no text (finish_reason=%s, "
+        "output_tokens=%s, reasoning_tokens=%s); retrying with a direct "
+        "JSON request.",
+        _finish_reason(response) or "unknown",
+        usage["output_tokens"],
+        usage["reasoning_tokens"],
+    )
+
+
 def build_spec(
     llm,
     *,
@@ -608,20 +711,31 @@ def build_spec(
     unit: str = "JPY_bn",
     currency: str = "",   # unknown by default: an asserted-but-wrong currency is worse than none
     skip_documents: set[str] | None = None,
-    max_attempts: int = 2,
+    max_attempts: int = 3,
     dump_path=None,
     overlay=None,
     consensus=None,
 ) -> tuple[ModelSpec, list[str]]:
-    """Ask the model for a spec, validate it, and let it correct one failure."""
+    """Ask the model for a spec, validate it, and let it correct its failures.
+
+    A truncated answer is a format retry (one compact-JSON request), not a
+    correction: the model never saw the defect the correction prompt describes.
+    """
     records = store.list_documents(as_of or None)
     index_text, excerpts = _excerpt_text(store, records, skip_documents or set())
     figures = _figure_snippets(store, records, as_of or None)
+    from . import capacity as capacity_module
+
+    growth_conflicts: list[str] = []
+    year_map = capacity_module.growth_map(
+        store, as_of or "", conflicts=growth_conflicts
+    )
     prompt = build_prompt(
         ticker=ticker, company=company, as_of=as_of, facts_text=facts_text,
         index_text=index_text, excerpts=excerpts, price=price, unit=unit, currency=currency,
         consensus=consensus, figures=figures,
         balance_sheet_text=_balance_sheet_text(store, records),
+        capacity_map=year_map,
     )
 
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -631,9 +745,36 @@ def build_spec(
     last_error = ""
     last_raw = ""
     known_documents = {record.document_id for record in records}
-    for _ in range(max_attempts):
-        raw = _content(llm.invoke(messages))
+    corrections = 0
+    format_retries = 0
+    empty_retries = 0
+    while corrections < max_attempts:
+        response = llm.invoke(messages)
+        raw = _content(response)
         last_raw = raw
+        if not raw.strip():
+            _log_empty_build(response)
+            if _finish_reason(response) == "length":
+                attempts.append("response hit the output limit")
+                last_error = "The model's response hit the output limit."
+                if format_retries >= 1:
+                    break
+                format_retries += 1
+                messages = [*messages, HumanMessage(LENGTH_RETRY)]
+            else:
+                attempts.append("empty response")
+                last_error = "The model returned an empty response."
+                if empty_retries >= 1:
+                    break
+                empty_retries += 1
+                messages = [
+                    *messages,
+                    HumanMessage(
+                        "Your previous reply was empty. Return only the complete "
+                        "JSON object now. Do not use tools."
+                    ),
+                ]
+            continue
         try:
             data = _extract_json(raw)
             _reject_bare_net_debt(data)
@@ -650,11 +791,24 @@ def build_spec(
                 overlay(spec)
             _normalise_spec(spec)
             _reject_unknown_citations(spec, known_documents)
+            for conflict in growth_conflicts:
+                if conflict not in spec.warnings:
+                    spec.warnings.append(conflict)
+            capacity_module.validate_growth(spec, year_map)
             kernel.run(spec)
             return spec, attempts
         except (ModelError, KeyError, TypeError, ValueError, AttributeError) as exc:
             last_error = str(exc)
             attempts.append(last_error)
+            if _finish_reason(response) == "length" and format_retries < 1:
+                # The JSON was cut off, not wrong: ask for the same object
+                # shorter and keep the correction budget for a real defect.
+                format_retries += 1
+                messages = [*messages, HumanMessage(LENGTH_RETRY)]
+                continue
+            corrections += 1
+            if corrections >= max_attempts:
+                break
             messages = [
                 *messages,
                 AIMessage(raw),
@@ -677,5 +831,5 @@ def build_spec(
             pass
     raise ModelError(
         "The model could not build a valid forecast after "
-        f"{max_attempts} attempts. Last error: {last_error}"
+        f"{max_attempts} correction attempts. Last error: {last_error}"
     )

@@ -1,4 +1,4 @@
-<div align="center" style="line-height: 1;">
+﻿<div align="center" style="line-height: 1;">
   <a href="https://arxiv.org/abs/2412.20138" target="_blank"><img alt="arXiv" src="https://img.shields.io/badge/arXiv-2412.20138-B31B1B?logo=arxiv"/></a>
 </div>
 <br>
@@ -60,7 +60,7 @@ Our framework decomposes complex trading tasks into specialized roles.
 - Fundamentals Analyst: Evaluates company financials and performance metrics, identifying intrinsic values and potential red flags.
 - Sentiment Analyst: Aggregates news headlines, StockTwits, and Reddit chatter into a single sentiment read to gauge short-term market mood.
 - News Analyst: Monitors global news and macroeconomic indicators, interpreting the impact of events on market conditions.
-- Technical Analyst: Utilizes technical indicators (like MACD and RSI) to detect trading patterns and forecast price movements.
+- Technical Analyst: Utilizes technical indicators (like MACD and RSI) to detect trading patterns and forecast price movements, plus point-in-time relative momentum against the instrument's local benchmark.
 
 The selected analysts work at the same time, each on its own tools, and the research debate starts once all of their reports are in.
 
@@ -194,6 +194,14 @@ tradingagents --ticker NVDA --date 2026-09-23 --analysts market,news,fundamental
 ```
 Each flag skips only its own question. Run without a terminal, a missing answer stops the run before it starts and names the flag or variable to set.
 
+Cleaning is per stock and exits without starting an analysis:
+```bash
+tradingagents --clean 2383.TT                    # move reports/logs, Fundamentals cache, model cache and checkpoints to trash
+tradingagents --clean 2383.TT --keep-cache --yes # clean reports/logs and model, keep the Fundamentals cache
+tradingagents --clean 2383.TT --keep-model --yes # clean reports/logs and Fundamentals cache, keep the internal model
+tradingagents --clean 2383.TT --purge --yes      # permanently delete the new trash
+```
+
 At start-up the interactive CLI mentions a newer release. It checks at most once a day, in the background, and sends nothing about your runs; set `TRADINGAGENTS_NO_UPDATE_CHECK=1` to turn it off. Runs without a terminal never check.
 
 A saved report also includes `complete_report.html`, the report as one page with its sections listed beside the text, for reading in a browser, on a phone or in print. Answering the save question at the prompt also asks about the page and can open it in your browser; `--no-html` skips it, and so does `ta.save_reports(state, "NVDA", html=False)` from Python.
@@ -280,6 +288,8 @@ US company statements come from SEC EDGAR, which records the date every figure w
 
 Other companies' statements come from Yahoo Finance, which dates a statement by the period it covers rather than by when it was published. A run dated today reads them; a run dated in the past is told they are withheld, since Yahoo cannot say which figures were public by then.
 
+Current/net share counts come from Bloomberg's `Shares Outstanding (m)` overview when the run date permits a present-day reference snapshot. A historical run keeps the corpus count, because the overview cannot prove what was public then. The forecast EPS weighted average and the full-conversion sensitivity always remain filing/corpus-derived; a current share count never replaces a weighted average. When the model carries a capital-structure ledger, the vendor count moves issued shares with current net shares (`issued = current net + treasury`) so the ledger still ties; an unknown treasury balance is not fabricated.
+
 Insider trades are dated by when they happened, not when they were filed, so a run dated in the past is told they are withheld as well.
 
 SEC asks callers to identify themselves and refuses requests that carry no contact address, so a default one is sent. Set your own so SEC can reach you rather than the project:
@@ -289,6 +299,132 @@ SEC_EDGAR_USER_AGENT="Your Name your@email.com"
 ```
 
 It covers companies that file with the SEC, including foreign companies listed in the US. Anything else, such as Hong Kong or A-share listings, falls through to the next vendor in the chain. EDGAR's machine-readable filings begin in 2009, and a fourth quarter is reported as unavailable rather than derived, because filers publish it only inside the annual figure.
+
+### Reusing the Fundamentals report
+
+The Fundamentals Analyst is the most expensive analyst call. The run keeps a
+cache at `<data_cache_dir>/fundamentals/<TICKER>/<analysis-date>.json`. The key
+is a SHA-256 fingerprint of every evidence file in the resolved corpus folder
+plus the manifest overrides, the analysis date, the research package, the
+portfolio context, the decision horizon and the prompt version. If none of that
+has changed, the report and its structured `SEGMENT_EVIDENCE` are reused; the
+research debate, reviewer and Portfolio Manager still receive the full report.
+
+Adding, deleting or modifying an evidence file invalidates the cache. So does a
+new analysis date or a rebuilt model. Set
+`TRADINGAGENTS_FUNDAMENTALS_CACHE=false` to force a fresh report. To adopt an
+existing report into the cache, run
+`python scripts/adopt_fundamentals_cache.py <TICKER> --date <YYYY-MM-DD>`.
+
+### Fundamentals reviewer
+
+The Fundamentals Analyst can use a second LLM to fact-check and proofread its
+draft. The reviewer pre-reads a compact corpus index into a dossier, then reads
+the draft and returns bounded findings (facts, arithmetic, citations, forecast
+assumptions, writing and format). The analyst gets one revision pass. The analyst
+may accept, partially accept or reject each finding with evidence; the reviewer
+is not a source and no second review follows. The final revised report is saved
+as before; the findings and the analyst response are kept beside it as a
+diagnostic and in the appendix.
+
+The interactive CLI asks each run; the previous reviewer provider/model are
+preselected, but the prompt always appears so a stale model cannot be used
+silently.
+
+```text
+Step 7b: Fundamentals Reviewer
+Add a second LLM to fact-check and proofread the Fundamentals report?
+```
+
+Flags and environment:
+
+```text
+--fundamentals-review / --no-fundamentals-review
+--fundamentals-review-provider <provider>
+--fundamentals-review-llm <model>
+--fundamentals-review-backend-url <url>
+
+TRADINGAGENTS_FUNDAMENTALS_REVIEW=true
+TRADINGAGENTS_FUNDAMENTALS_REVIEW_PROVIDER=openai
+TRADINGAGENTS_FUNDAMENTALS_REVIEW_LLM=gpt-6-sol
+TRADINGAGENTS_FUNDAMENTALS_REVIEW_BACKEND_URL=
+TRADINGAGENTS_FUNDAMENTALS_REVIEW_TEMPERATURE=0.0
+TRADINGAGENTS_FUNDAMENTALS_REVIEW_MAX_TOOL_ROUNDS=6
+```
+
+The reviewer defaults to the deep-tier provider and model; a different provider
+needs its own model and API key. The feature is opt-in because it adds a
+pre-read, a review and one revision pass plus document reads. The Fundamentals
+report targets 4,000 words including tables and hard-caps at 4,500; the data
+note, documents-cited table and `SEGMENT_EVIDENCE` block are excluded. Missing
+sections are completed with a targeted section-only call before the reviewer
+runs; if the report is still incomplete, the run stops rather than passing a
+partial report to the debate/RM/PM. If the
+model omits the segment block but the report itself states the limitation, the
+runtime records `NO_SEGMENT_DISCLOSURE` or `SEGMENT_DATA_INCOMPLETE` instead of
+inventing segment data; a report with no stated limitation still blocks. Use a
+long-context, tool-capable reviewer: it reads every visible corpus document in
+its pre-read (bounded digest plus targeted full reads), builds an evidence
+dossier, and then critiques the draft. The reviewer has its own output cap
+(`TRADINGAGENTS_FUNDAMENTALS_REVIEW_MAX_TOKENS`, default 16,384), separate from
+the writer/RM/PM. If the reviewer cannot see the draft or returns an unusable
+answer, the run retries the review
+(`TRADINGAGENTS_FUNDAMENTALS_REVIEW_ATTEMPTS`, default 3). Review and revision
+failures are advisory: the analyst's latest draft is published with
+`Fundamentals review: REVIEW_FAILED` or `REVISION_FAILED` and the run proceeds.
+Only an empty analyst final message stops the run as `EMPTY_REPORT`. The flat
+`reports/fundamentals_report.md` is written after the review/revision; the review
+is internal and is not written to the report folder or appendix. The review is
+advisory: it does not create a new publication gate. The Fundamentals cache key
+includes the reviewer model and prompt versions, so changing either forces a
+fresh report; a cache hit returns the already-reviewed report.
+
+
+Cleaning is per stock, never global:
+
+```powershell
+TradingAgents --clean 2383.TT                  # move reports/logs, Fundamentals cache, model cache and checkpoints to trash
+TradingAgents --clean 2383.TT --keep-cache    # clean reports/logs and model, keep the Fundamentals cache
+TradingAgents --clean 2383.TT --keep-model    # clean reports/logs and Fundamentals cache, keep the internal model
+TradingAgents --clean 2383.TT --purge --yes   # permanently delete the new trash
+```
+
+The repo wrapper skips its corpus question for a clean command:
+
+```powershell
+.\TradeAgents --clean 2383.TT --keep-cache --yes
+```
+
+`--clean` exits after cleaning. It does not touch another ticker, the corpus or
+the memory log. It also clears that stock's checkpoints, so a clean run starts
+fresh. Use `--keep-model` when you deliberately want to reuse the internal
+forecast model; otherwise the next run builds a fresh one.
+
+### Market-relative momentum
+
+When the price chain starts with Bloomberg and the `blpapi` backend is configured,
+the Technical Analyst also receives a deterministic relative-momentum block:
+5-session, 1-, 3- and 6-month price returns for the stock and its local index,
+split-adjusted, plus a 252-session beta with R² and observation count, raw excess
+return and beta-adjusted excess return. It is point-in-time: the block ends on the
+same completed session as the controlling price, and the monthly windows are
+computed from bars because Bloomberg's `CHG_PCT_1M/3M/6M` fields are snapshot-only.
+It is advisory timing/context only; it never changes the rating, fair value or
+target.
+
+The benchmark is selected by exchange suffix (`TWSE Index`, `TPX Index`,
+`HSI Index`, `SPX Index`, …). Set `TRADINGAGENTS_RELATIVE_MOMENTUM_BENCHMARK` to
+override it for a market the map does not cover:
+
+```powershell
+$env:TRADINGAGENTS_RELATIVE_MOMENTUM_BENCHMARK = "TWSE Index"
+$env:TRADINGAGENTS_RELATIVE_MOMENTUM_BETA_WINDOW = "252"
+```
+
+An unknown suffix or a missing benchmark produces no block; the run is not blocked.
+The feature is on by default, but only for a Bloomberg-first price chain with the
+desktop `blpapi` backend. `BETA_RAW_OVERRIDABLE` and `CHG_PCT_5D` are cross-checks;
+the bar-derived values stay controlling.
 
 ### Current holdings
 

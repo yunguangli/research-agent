@@ -244,3 +244,30 @@ def test_a_non_applicable_check_does_not_fail_a_passing_run():
         decision={"action": "Hold", "price": 100.0},
     )
     assert result["overall"] == verification.PASS
+
+@pytest.mark.unit
+def test_a_documentation_only_audit_failure_qualifies_the_decision():
+    result = verification.decision_check(
+        action="Buy",
+        audit={
+            "validation_passed": False,
+            "substantive_failures": [],
+            "documentation_failures": ["no confirmation condition is stated"],
+        },
+    )
+    assert result.outcome == verification.QUALIFIED
+    assert "documentation qualification" in result.reasons[0]
+
+
+@pytest.mark.unit
+def test_a_substantive_audit_failure_still_fails_the_decision():
+    result = verification.decision_check(
+        action="Buy",
+        audit={
+            "validation_passed": False,
+            "substantive_failures": ["the reasoning uses suppressed figures"],
+            "documentation_failures": [],
+        },
+    )
+    assert result.outcome == verification.FAIL
+    assert "suppressed figures" in result.reasons[0]

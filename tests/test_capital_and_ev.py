@@ -88,6 +88,18 @@ def spec(**overrides) -> ModelSpec:
     return base
 
 
+def ev_spec(**overrides) -> ModelSpec:
+    """The same model without a convertible, for EV arithmetic tests.
+
+    A convertible with no resolved face or conversion price blocks the EV bridge
+    by design; these tests exercise the debt/cash arithmetic, not that guard.
+    """
+    model = spec(**overrides)
+    if model.capital_structure is not None:
+        model.capital_structure.convertibles = []
+    return model
+
+
 # --- capital structure --------------------------------------------------------
 
 
@@ -217,8 +229,42 @@ def test_market_cap_uses_net_shares_from_the_capital_structure():
 # --- EV/EBITDA ----------------------------------------------------------------
 
 
+def test_a_fair_value_basis_without_eps_falls_back_to_a_valid_basis():
+    model = spec()
+    model.valuation.fair_value_basis = "full_share"
+
+    value = valuation.value(kernel.run(model))
+
+    assert value.basis == "diluted_average"
+    assert value.eps_available is True
+    assert value.eps > 0
+    assert value.fair_value_low is not None
+    assert value.fair_value_low > 0
+    assert value.fair_value_high > value.fair_value_low
+    assert any("Fair-value basis" in warning for warning in model.warnings)
+
+
+def test_a_missing_positive_eps_has_no_zero_zero_band():
+    model = spec()
+    model.forecast["FY26"] = Financials(net_profit=0.0)
+    model.cashflow["FY26"] = CashFlow(
+        net_profit=0.0,
+        depreciation=5.0,
+        working_capital_change=-1.0,
+        capex=4.0,
+    )
+    model.valuation.fair_value_basis = "full_share"
+
+    value = valuation.value(kernel.run(model))
+
+    assert value.eps_available is False
+    assert value.fair_value_low is None
+    assert value.fair_value_high is None
+    assert value.fair_value_mid is None
+
+
 def test_ev_ebitda_is_computed_once_without_double_counting_net_debt():
-    value = valuation.value(kernel.run(spec()))
+    value = valuation.value(kernel.run(ev_spec()))
 
     assert value.ebitda == pytest.approx(25.0)          # OP 20 + D&A 5
     assert value.enterprise_value == pytest.approx(250.0)
@@ -235,7 +281,7 @@ def test_a_missing_net_debt_leaves_ev_and_equity_unestablished():
 
 
 def test_verified_debt_and_cash_components_produce_a_verified_ev_ebitda():
-    model = spec()
+    model = ev_spec()
 
     assert model.net_debt.components_verified() is True
     value = valuation.value(kernel.run(model))
@@ -304,7 +350,7 @@ def test_a_missing_cash_component_is_never_defaulted_to_zero():
 def test_the_ev_per_share_output_reconciles_to_the_equity_value():
     from tradingagents.research import valuation as valuation_module
 
-    model = spec()
+    model = ev_spec()
     value = valuation_module.value(kernel.run(model))
 
     assert value.ev_per_share is not None
@@ -431,7 +477,7 @@ def test_a_treasury_cancellation_leaves_net_shares_unchanged():
 
 
 def test_the_ev_per_share_denominator_is_its_own_named_basis():
-    model = spec()
+    model = ev_spec()
     model.share_bases.append(ShareBase("equity_alt", 206.0))
     model.valuation.equity_value_share_basis = "equity_alt"
 
@@ -442,7 +488,7 @@ def test_the_ev_per_share_denominator_is_its_own_named_basis():
 
 
 def test_an_ebitda_valuation_uses_ebitda_not_operating_profit():
-    value = valuation.value(kernel.run(spec()))
+    value = valuation.value(kernel.run(ev_spec()))
 
     assert value.ebitda == pytest.approx(25.0)          # OP 20 + D&A 5
     assert value.enterprise_value == pytest.approx(250.0)
@@ -475,7 +521,7 @@ def test_capex_without_a_commissioning_date_is_a_warning():
 
 
 def test_ev_ebitda_is_published_when_eps_is_suppressed():
-    model = kernel.run(spec())
+    model = kernel.run(ev_spec())
     value = valuation.value(model)
 
     text = compact_summary(
@@ -490,3 +536,12 @@ def test_ev_ebitda_is_published_when_eps_is_suppressed():
     assert "EPS full_share" not in text
     assert "EPS diluted_average" not in text
     assert "per share 0" not in text
+
+def test_an_unresolved_convertible_blocks_the_ev_bridge():
+    """A convertible with no face or conversion price cannot be placed."""
+    model = spec()   # the fixture's CB has shares but no face/conversion price
+    value = valuation.value(kernel.run(model))
+
+    assert value.enterprise_value is None
+    assert value.ev_equity_value is None
+    assert value.ev_per_share is None

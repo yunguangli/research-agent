@@ -22,6 +22,7 @@ from stockstats import wrap
 
 from tradingagents.dataflows.bars import load_bars
 from tradingagents.dataflows.errors import NoMarketDataError
+from tradingagents.dataflows.prices import session_closed
 from tradingagents.dataflows.symbols import normalize_symbol
 
 # A fixed, common indicator set so the snapshot is the same shape every run.
@@ -32,12 +33,19 @@ DEFAULT_SNAPSHOT_INDICATORS: tuple[str, ...] = (
 )
 
 
-def _verified_rows(symbol: str, as_of_date: str) -> pd.DataFrame:
+def _verified_rows(
+    symbol: str, as_of_date: str, closed: bool | None = None
+) -> pd.DataFrame:
     """OHLCV on or before as_of_date, date-sorted. Raises NoMarketDataError if nothing usable.
 
     ``load_bars`` already normalizes the Date column and filters out
     look-ahead rows, but we re-apply the cutoff defensively — this is a
     verification path, so it must not trust its input to be pre-filtered.
+
+    When the latest session has not closed, its bar is not a close: it is
+    dropped so every indicator, ATR percentage and volume comparison in the
+    report is computed from a completed session. The caller records the
+    intraday print separately; it is timing evidence, never a full-day number.
     """
     # As reported: this snapshot is quoted by the agents as exact prices, so a
     # gap-filled cell would put the previous session's number under this date.
@@ -49,8 +57,15 @@ def _verified_rows(symbol: str, as_of_date: str) -> pd.DataFrame:
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
     df = df.dropna(subset=["Date"])
     df = df[df["Date"] <= pd.to_datetime(as_of_date)].sort_values("Date")
+    if closed is False:
+        df = df[df["Date"] < pd.to_datetime(as_of_date)]
     if df.empty:
-        raise NoMarketDataError(symbol, normalize_symbol(symbol), f"no price rows on or before {as_of_date}")
+        reason = (
+            f"no completed session on or before {as_of_date}"
+            if closed is False
+            else f"no price rows on or before {as_of_date}"
+        )
+        raise NoMarketDataError(symbol, normalize_symbol(symbol), reason)
     return df
 
 
@@ -75,10 +90,11 @@ def build_verified_market_snapshot(
     indicators: Iterable[str] | None = None,
 ) -> str:
     """Render a ground-truth snapshot: latest OHLCV row, indicators, recent closes."""
+    closed = session_closed(symbol, as_of_date)
     # `df` keeps the original capitalized OHLCV columns (Open/High/Low/Close/
     # Volume); stockstats `wrap()` lowercases columns and adds indicator
     # columns, so read raw prices from `df` and indicators from `stock_df`.
-    df = _verified_rows(symbol, as_of_date)
+    df = _verified_rows(symbol, as_of_date, closed=closed)
     stock_df = wrap(df.copy())
 
     selected = tuple(indicators or DEFAULT_SNAPSHOT_INDICATORS)
@@ -101,6 +117,17 @@ def build_verified_market_snapshot(
         f"- Requested analysis date: {as_of_date}",
         f"- Latest trading row used: {latest_date}",
         "- Rows after the requested analysis date are excluded before verification.",
+    ]
+    if closed is False:
+        lines.append(
+            "- Session status: INTRADAY — the current session's bar is excluded; "
+            "every indicator below uses the last completed close."
+        )
+    elif closed is True:
+        lines.append("- Session status: COMPLETE_OFFICIAL_CLOSE")
+    else:
+        lines.append("- Session status: UNKNOWN — the venue close time is not configured.")
+    lines += [
         "",
         "### Latest verified OHLCV row",
         "",
